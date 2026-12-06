@@ -238,9 +238,10 @@ function buildBudget(household, cats, showBenchmark = true) {
 }
 
 // ============================================================
-// Transactions — parsing bank CSVs, categorising, month maths.
-// A transaction is { id, date: "YYYY-MM-DD", amount, description, categoryId, paidBy }.
-// amount > 0 is money spent; < 0 is a refund. categoryId null = uncategorised.
+// Budget-side transactions & month maths.
+// Spending is imported into the ledger (ledger.js, integer cents); Ledger.toBudgetTransactions
+// turns posted personal rows into { id, date: "YYYY-MM-DD", amount ($), description, categoryId }
+// for the plan-vs-actual, overview and forecast maths below. categoryId null = not in budget.
 // ============================================================
 
 const UNCATEGORIZED = "__none";
@@ -273,223 +274,6 @@ function shortDate(iso) {
   const [y, m, d] = iso.split("-").map(Number);
   return new Date(y, m - 1, d).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
-
-// ---- CSV ----
-
-function detectDelimiter(text) {
-  const sample = text.split(/\r?\n/).slice(0, 10).join("\n");
-  const counts = [",", ";", "\t"].map((d) => [d, sample.split(d).length - 1]);
-  counts.sort((a, b) => b[1] - a[1]);
-  return counts[0][1] > 0 ? counts[0][0] : ",";
-}
-
-// RFC 4180-style: quoted fields, "" escapes, commas/newlines inside quotes, CRLF.
-function parseCSV(text, delim = detectDelimiter(text)) {
-  text = text.replace(/^﻿/, "");
-  const rows = [];
-  let row = [];
-  let field = "";
-  let quoted = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (quoted) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') { field += '"'; i++; }
-        else quoted = false;
-      } else field += ch;
-    } else if (ch === '"') quoted = true;
-    else if (ch === delim) { row.push(field); field = ""; }
-    else if (ch === "\n" || ch === "\r") {
-      if (ch === "\r" && text[i + 1] === "\n") i++;
-      row.push(field);
-      rows.push(row);
-      row = [];
-      field = "";
-    } else field += ch;
-  }
-  if (field !== "" || row.length) { row.push(field); rows.push(row); }
-  return rows.map((r) => r.map((c) => c.trim())).filter((r) => r.some((c) => c !== ""));
-}
-
-// "$1,234.56", "-12.50", "(12.50)", "12.50-", "CAD 4.00" -> number; anything else -> null
-function parseAmount(raw) {
-  if (raw == null) return null;
-  let s = String(raw).trim();
-  if (!s) return null;
-  let neg = false;
-  if (/^\(.*\)$/.test(s)) { neg = true; s = s.slice(1, -1); }
-  s = s.replace(/CAD|USD|\$|\s/gi, "");
-  if (s.endsWith("-")) { neg = !neg; s = s.slice(0, -1); }
-  if (s.startsWith("-")) { neg = !neg; s = s.slice(1); }
-  else if (s.startsWith("+")) s = s.slice(1);
-  s = s.replace(/,/g, "");
-  if (!/^\d*\.?\d+$/.test(s)) return null;
-  const n = parseFloat(s);
-  return neg ? -n : n;
-}
-
-const DATE_FORMATS = { mdy: "Month first (11/03/2026)", dmy: "Day first (03/11/2026)" };
-
-// Returns "YYYY-MM-DD" or null. `fmt` only matters for ambiguous a/b/yyyy dates.
-function parseDateWith(raw, fmt = "mdy") {
-  const s = String(raw || "").trim();
-  if (!s) return null;
-  let y, m, d, mt;
-  if ((mt = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/))) [y, m, d] = [+mt[1], +mt[2], +mt[3]];
-  else if ((mt = s.match(/^(\d{4})(\d{2})(\d{2})$/))) [y, m, d] = [+mt[1], +mt[2], +mt[3]];
-  else if ((mt = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/))) {
-    const a = +mt[1], b = +mt[2];
-    y = +mt[3];
-    if (y < 100) y += 2000;
-    if (fmt === "dmy") [d, m] = [a, b];
-    else [m, d] = [a, b];
-  } else if (/[a-z]/i.test(s)) {
-    const t = Date.parse(s);
-    if (isNaN(t)) return null;
-    const dt = new Date(t);
-    [y, m, d] = [dt.getFullYear(), dt.getMonth() + 1, dt.getDate()];
-  } else return null;
-  if (!(y > 1900 && m >= 1 && m <= 12 && d >= 1 && d <= daysInMonth(`${y}-${pad2(m)}`))) return null;
-  return `${y}-${pad2(m)}-${pad2(d)}`;
-}
-
-function guessDateFormat(values) {
-  let firstOver12 = false, secondOver12 = false;
-  for (const v of values) {
-    const mt = String(v || "").trim().match(/^(\d{1,2})[-/.](\d{1,2})[-/.]\d{2,4}$/);
-    if (!mt) continue;
-    if (+mt[1] > 12) firstOver12 = true;
-    if (+mt[2] > 12) secondOver12 = true;
-  }
-  return firstOver12 && !secondOver12 ? "dmy" : "mdy";
-}
-
-// A first row is a header if nothing in it parses as a date or an amount.
-const looksLikeHeader = (row) =>
-  row.some((c) => /[a-z]/i.test(c)) && !row.some((c) => parseDateWith(c) || parseAmount(c) !== null);
-
-// Best guess at which columns hold what. Returns column indexes (or null).
-function guessColumns(rows, hasHeader) {
-  const header = hasHeader ? rows[0] : [];
-  const body = (hasHeader ? rows.slice(1) : rows).slice(0, 30);
-  const n = Math.max(0, ...rows.map((r) => r.length));
-  const cols = [...Array(n).keys()];
-  const byName = (re) => {
-    const i = header.findIndex((h) => re.test(h || ""));
-    return i >= 0 ? i : null;
-  };
-  const share = (i, test) => (body.length ? body.filter((r) => test(r[i])).length / body.length : 0);
-  const isDate = (i) => share(i, (v) => parseDateWith(v)) >= 0.8;
-  // Numeric = every non-empty cell is an amount. Money-in columns are mostly blank, so
-  // judge by the filled cells only (but need at least one).
-  const isNum = (i) => {
-    const filled = body.map((r) => r[i]).filter((v) => v);
-    return filled.length > 0 && filled.filter((v) => parseAmount(v) !== null).length / filled.length >= 0.9;
-  };
-
-  let date = byName(/date|posted/i);
-  let desc = byName(/desc|payee|merchant|name|details|memo|narrative|transaction$/i);
-  let amount = byName(/^amount|^amt|^value|^cad\b/i);
-  let debit = byName(/debit|withdraw|money out|paid out|charges?$/i);
-  let credit = byName(/credit|deposit|money in|paid in|payments?$/i);
-
-  if (date == null) date = cols.find(isDate) ?? null;
-  const numeric = cols.filter((i) => i !== date && isNum(i));
-  if (amount == null && debit == null) {
-    // Headerless bank files often go: date, description, debit, credit, balance.
-    if (!hasHeader && numeric.length >= 3) [debit, credit] = numeric;
-    else amount = numeric[0] ?? null;
-  }
-  if (desc == null) {
-    const avgLen = (i) => body.reduce((s, r) => s + (r[i] || "").length, 0) / (body.length || 1);
-    desc = cols.filter((i) => ![date, amount, debit, credit].includes(i) && !isNum(i) && !isDate(i)).sort((a, b) => avgLen(b) - avgLen(a))[0] ?? null;
-  }
-  const mode = amount == null && (debit != null || credit != null) ? "split" : "single";
-  return { date, desc, amount, debit, credit, mode };
-}
-
-// For a single amount column: are purchases shown as negative or positive numbers?
-function guessSign(rows, col) {
-  const vals = rows.map((r) => parseAmount(r[col])).filter((v) => v !== null && v !== 0);
-  const neg = vals.filter((v) => v < 0).length;
-  return neg > vals.length / 2 ? "negative" : "positive";
-}
-
-// Turns parsed CSV rows into candidate transactions (spend > 0, money in < 0).
-function readImportRows(rows, map) {
-  const out = [];
-  rows.forEach((r, i) => {
-    const date = parseDateWith(r[map.date], map.dateFormat);
-    let spend = null;
-    if (map.mode === "split") {
-      const d = parseAmount(r[map.debit]);
-      const c = parseAmount(r[map.credit]);
-      if (d !== null || c !== null) spend = Math.abs(d || 0) - Math.abs(c || 0);
-    } else {
-      const v = parseAmount(r[map.amount]);
-      if (v !== null) spend = map.sign === "negative" ? -v : v;
-    }
-    if (!date || spend === null || spend === 0) return;
-    out.push({ row: i, date, amount: Math.round(spend * 100) / 100, description: (r[map.desc] || "").replace(/\s+/g, " ").trim() });
-  });
-  return out;
-}
-
-// ---- Categorising ----
-
-const DESC_NOISE = new Set(["pos", "purchase", "debit", "visa", "interac", "card", "payment", "pre", "authorized", "www", "com", "ca", "inc", "ltd", "the", "pmt", "ach", "e", "tfr", "on", "qc", "bc", "ab"]);
-const normalizeDesc = (s) =>
-  String(s || "").toLowerCase().replace(/[^a-z&]+/g, " ").split(" ").filter((w) => w.length >= 2 && !DESC_NOISE.has(w)).join(" ");
-// "COSTCO WHOLESALE #1234 TORONTO ON" -> "costco wholesale": the bit that identifies the merchant.
-const merchantKey = (s) => normalizeDesc(s).split(" ").slice(0, 2).join(" ");
-
-// Fallback hints when no learned rule matches: [pattern, word that appears in your category name].
-const KEYWORD_HINTS = [
-  [/uber ?eats|skip ?the ?dishes|doordash|restaurant|pizza|burger|sushi|cafe|coffee|starbucks|tim hortons|mcdonald/, "dining"],
-  [/\blcbo\b|beer store|\bbar\b|\bpub\b|brew|liquor|wine rack/, "drinks"],
-  [/grocer|loblaw|no frills|metro|sobeys|costco|farm boy|freshco|food basics|longo|t ?& ?t|walmart/, "groceries"],
-  [/\brent\b|property management|landlord/, "rent"],
-  [/green p|impark|parking|\bhonk\b|precise park/, "parking"],
-  [/fido|koodo|freedom mobile|public mobile|chatr|virgin plus|\btelus\b|wireless/, "phone"],
-  [/hydro|enbridge|toronto water|internet|\bbell\b|rogers|teksavvy|utilit/, "utilities"],
-  [/petro|esso|\bshell\b|ultramar|pioneer|\bgas\b|fuel|car wash|insurance|presto|\bttc\b|\blyft\b|\buber\b/, "vehicle"],
-  [/goodlife|fitness|\bgym\b|yoga|climb|f45|equinox|anytime fit/, "gym"],
-  [/steam|playstation|nintendo|xbox|netflix|spotify|disney|cineplex|ticketmaster|crave/, "hobbies"],
-  [/winners|h ?& ?m|uniqlo|zara|sephora|shoppers|salon|barber|aritzia|simons|clothing/, "clothing"],
-];
-
-// Picks a category for a description: your learned rules first (longest match wins),
-// then keyword hints that match one of your category names. Returns { categoryId, via }.
-function suggestCategory(description, rules, categories) {
-  const text = normalizeDesc(description);
-  const ids = new Set(categories.map((c) => c.id));
-  let best = null;
-  for (const r of rules) {
-    if (r.match && ids.has(r.categoryId) && text.includes(r.match) && (!best || r.match.length > best.match.length)) best = r;
-  }
-  if (best) return { categoryId: best.categoryId, via: "rule" };
-  const raw = String(description || "").toLowerCase();
-  for (const [re, word] of KEYWORD_HINTS) {
-    if (!re.test(raw)) continue;
-    const c = categories.find((x) => x.name.toLowerCase().includes(word));
-    if (c) return { categoryId: c.id, via: "guess" };
-  }
-  return { categoryId: null, via: null };
-}
-
-// Adds or updates "descriptions containing <match> -> category" rules.
-function learnRules(rules, learned) {
-  const next = [...rules];
-  for (const { match, categoryId } of learned) {
-    if (!match) continue;
-    const i = next.findIndex((r) => r.match === match);
-    if (i >= 0) next[i] = { ...next[i], categoryId };
-    else next.push({ id: newId("r"), match, categoryId });
-  }
-  return next;
-}
-
-const dupKey = (t) => `${t.date}|${Math.round(Number(t.amount) * 100)}|${normalizeDesc(t.description)}`;
 
 // Old (v3) expenses stored a fixed category label; map it onto the matching budget category.
 const LEGACY_EXPENSE_WORDS = {
@@ -848,7 +632,9 @@ const LEGACY_HOLDINGS_KEY = "holdings:v1"; // read once for migration, never wri
 // v4: expenses -> transactions linked to category ids, plus learned categorising rules.
 // v5: forecast settings, scenarios and events.
 // v6: personal budget — categories say how they're split (mine / by income / 50-50).
-const STORE_VERSION = 6;
+// v7: spending is an imported ledger (ledger.js); old manual transactions move to
+//     legacyTransactions until the user downloads/removes them; learned rules dropped.
+const STORE_VERSION = 7;
 
 const DEFAULT_HOLDINGS = {
   balances: {},
@@ -883,8 +669,9 @@ function defaultState() {
     household,
     categories: buildTemplateCategories(household.people),
     settings: { showBenchmark: true },
-    transactions: [],
-    rules: [],
+    ledger: Ledger.emptyLedger(),
+    categoryMap: {}, // imported category id -> budget category id (null = not in budget)
+    legacyTransactions: [],
     forecast: defaultForecast(),
     holdings: normalizeHoldings({}),
   };
@@ -936,7 +723,7 @@ function normalizeCategory(c) {
 // Accepts a holdings:v1 payload or an old holdings JSON export and returns the current holdings shape.
 function normalizeHoldings(d) {
   const h = freshHoldings();
-  if (!isObj(d)) return h;
+  if (!isObj(d)) d = {}; // still build stages below — returning early left them undefined and crashed the Savings tab
   for (const k of ["balances", "contribs", "targets", "roomUsed"]) if (isObj(d[k])) h[k] = d[k];
   h.allocPct = cleanPcts(d.allocPct); // legacy single plan — becomes Stage 1 if there are no stages
   h.stagesStart = typeof d.stagesStart === "string" && MONTH_KEY_RE.test(d.stagesStart) ? d.stagesStart : currentMonthKey();
@@ -972,16 +759,19 @@ function normalizeState(d) {
   }
 
   if (isObj(d.settings) && typeof d.settings.showBenchmark === "boolean") s.settings.showBenchmark = d.settings.showBenchmark;
-  if (Array.isArray(d.transactions)) {
-    s.transactions = d.transactions.filter(isObj).map(normalizeTransaction);
-  } else if (Array.isArray(d.expenses)) {
-    // v2/v3 migration: old expenses used fixed labels like "Dining Out"; link them to categories.
-    s.transactions = migrateExpenses(d.expenses, s.categories);
+  s.ledger = Ledger.normalizeLedger(d.ledger);
+  if (isObj(d.categoryMap)) {
+    for (const [k, v] of Object.entries(d.categoryMap)) {
+      if (Ledger.CATEGORY[k] && (v === null || typeof v === "string")) s.categoryMap[k] = v;
+    }
   }
-  if (Array.isArray(d.rules)) {
-    s.rules = d.rules
-      .filter((r) => isObj(r) && typeof r.match === "string" && r.match && typeof r.categoryId === "string")
-      .map((r) => ({ id: typeof r.id === "string" ? r.id : newId("r"), match: r.match, categoryId: r.categoryId }));
+  // Manual spending from v6 and earlier is kept aside, untouched, until the user removes it.
+  if (Array.isArray(d.legacyTransactions)) {
+    s.legacyTransactions = d.legacyTransactions.filter(isObj).map(normalizeTransaction);
+  } else if (Array.isArray(d.transactions)) {
+    s.legacyTransactions = d.transactions.filter(isObj).map(normalizeTransaction);
+  } else if (Array.isArray(d.expenses)) {
+    s.legacyTransactions = migrateExpenses(d.expenses, s.categories);
   }
   s.forecast = normalizeForecast(d.forecast);
   s.holdings = normalizeHoldings(d.holdings);
@@ -1172,17 +962,29 @@ const TABS = [
 
 function BudgetVoronoi() {
   const [store, setStore, saveStatus] = useStore();
-  const { household, categories, settings, transactions, rules, forecast, holdings } = store;
+  const { household, categories, settings, ledger, categoryMap: savedMap, legacyTransactions, forecast, holdings } = store;
   const setForecast = keySetter(setStore, "forecast");
   const setHousehold = keySetter(setStore, "household");
   const setCategories = keySetter(setStore, "categories");
   const setSettings = keySetter(setStore, "settings");
   const showBenchmark = settings.showBenchmark;
-  const setTransactions = keySetter(setStore, "transactions");
-  const setRules = keySetter(setStore, "rules");
+  const setLedger = keySetter(setStore, "ledger");
   const setHoldings = keySetter(setStore, "holdings");
 
-  // Full backup of everything (budget, spending, rules, holdings).
+  // Imported categories -> budget categories: saved choices, plus name-based guesses for the rest.
+  const categoryMap = useMemo(() => Ledger.suggestCategoryMap(categories, savedMap), [categories, savedMap]);
+  const setMapping = (taxonomyId, budgetId) => setStore((p) => ({ ...p, categoryMap: { ...categoryMap, ...p.categoryMap, [taxonomyId]: budgetId } }));
+  // Posted personal spending in the shape the budget / overview / forecast maths expect.
+  const budgetTx = useMemo(() => Ledger.toBudgetTransactions(ledger, categoryMap), [ledger, categoryMap]);
+
+  const exportLegacy = () =>
+    downloadFile(
+      `budget-telemetry-backup_old-spending_${todayISO()}.json`,
+      JSON.stringify({ app: "budget-telemetry", kind: "legacy-spending", exportedAt: new Date().toISOString(), transactions: legacyTransactions }, null, 2),
+      "application/json"
+    );
+
+  // Full backup of everything (budget, spending ledger, holdings).
   const exportBackup = () =>
     downloadFile(
       `budget-telemetry-backup_${todayISO()}.json`,
@@ -1518,6 +1320,45 @@ function BudgetVoronoi() {
         .badge { font-size: 11.5px; padding: 2px 8px; border-radius: 999px; border: 1px solid rgba(51,214,255,0.3); color: #9AA6BA; }
         .badge.warn { color: #FFC145; border-color: rgba(255,193,69,0.5); }
         .badge.in { color: ${GREEN}; border-color: rgba(61,255,176,0.4); }
+
+        /* ---- Spending ledger ---- */
+        .spend-filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 14px; }
+        .stat-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(170px, 45%), 1fr)); gap: 10px; margin-bottom: 18px; }
+        .spend-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 18px; margin-bottom: 18px; align-items: start; }
+        .spend-grid > *, .stat-row > *, .spark-grid > * { min-width: 0; }
+        .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px; vertical-align: 0; flex-shrink: 0; }
+        .chart-tip {
+          position: absolute; z-index: 5; width: 220px; pointer-events: none; padding: 8px 10px; font-size: 12.5px; color: #E7ECF2;
+          background: #0D141C; border: 1px solid rgba(51,214,255,0.35); border-radius: 4px; box-shadow: 0 6px 24px rgba(0,0,0,0.6);
+        }
+        .tip-row { display: flex; justify-content: space-between; gap: 10px; line-height: 1.6; }
+        .cat-row, .spark-cell {
+          display: block; width: 100%; text-align: left; background: transparent; border: 1px solid transparent; border-radius: 3px;
+          padding: 7px 8px; margin: 0 0 2px; color: inherit; font: inherit; cursor: pointer;
+        }
+        .cat-row:hover, .cat-row.is-active, .spark-cell:hover { background: rgba(51,214,255,0.07); border-color: rgba(51,214,255,0.25); }
+        .hbar { height: 8px; margin: 6px 0 4px; }
+        .hbar > div { height: 100%; border-radius: 0 4px 4px 0; min-width: 2px; }
+        .div-row { display: grid; grid-template-columns: minmax(90px, 1.3fr) 2fr auto; gap: 10px; align-items: center; padding: 5px 0; font-size: 13px; }
+        .div-label { color: #E7ECF2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .div-track { position: relative; height: 12px; }
+        .div-mid { position: absolute; left: 50%; top: -3px; bottom: -3px; width: 1px; background: rgba(154,166,186,0.6); }
+        .div-bar { position: absolute; top: 0; height: 100%; min-width: 2px; }
+        .div-val { color: #B9C4D6; text-align: right; white-space: nowrap; font-size: 12.5px; }
+        .spark-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(150px, 45%), 1fr)); gap: 8px; }
+        .spark-cell { border-color: rgba(51,214,255,0.1); padding: 10px; margin: 0; }
+        .data-table { width: 100%; border-collapse: collapse; font-size: 13px; color: #B9C4D6; }
+        .data-table th { font-weight: 600; font-size: 12.5px; color: #8E9AAD; padding: 6px 6px; border-bottom: 1px solid rgba(51,214,255,0.2); }
+        .data-table td { padding: 7px 6px; border-bottom: 1px solid rgba(51,214,255,0.08); vertical-align: top; }
+        .data-table tbody tr:hover { background: rgba(51,214,255,0.05); }
+        .review-item { padding: 10px 0; border-bottom: 1px solid rgba(51,214,255,0.08); }
+        .map-row { display: grid; grid-template-columns: 1fr minmax(150px, 1fr); gap: 10px; align-items: center; padding: 3px 0 3px 15px; }
+        .ledger-filters { display: grid; grid-template-columns: 2fr 1.4fr 1fr; gap: 8px; }
+        @media (max-width: 640px) { .ledger-filters { grid-template-columns: 1fr 1fr; } .ledger-filters > input { grid-column: 1 / -1; } }
+        .detail-grid { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-size: 13px; color: #B9C4D6; }
+        .detail-grid > span:nth-child(odd) { color: #8E9AAD; }
+        .detail-grid > span { min-width: 0; overflow-wrap: anywhere; }
+        details > summary { list-style-position: inside; }
         @media (max-width: 420px) {
           .row-input { width: 78px; }
           .editor { margin-left: 0; }
@@ -1741,8 +1582,8 @@ function BudgetVoronoi() {
 
       {tab === "home" && (
         <OverviewPage
-          transactions={transactions}
-          setTransactions={setTransactions}
+          transactions={budgetTx}
+          hasLedger={ledger.rows.length > 0}
           categories={categories}
           share={budget.share}
           budget={budget}
@@ -1753,10 +1594,11 @@ function BudgetVoronoi() {
 
       {tab === "spending" && (
         <SpendingPage
-          transactions={transactions}
-          setTransactions={setTransactions}
-          rules={rules}
-          setRules={setRules}
+          ledger={ledger}
+          setLedger={setLedger}
+          categoryMap={categoryMap}
+          setMapping={setMapping}
+          budgetTx={budgetTx}
           categories={categories}
           share={budget.share}
           saveStatus={saveStatus}
@@ -1769,7 +1611,7 @@ function BudgetVoronoi() {
           setForecast={setForecast}
           household={household}
           categories={categories}
-          transactions={transactions}
+          transactions={budgetTx}
           holdings={holdings}
           saveStatus={saveStatus}
           goTo={goTo}
@@ -1797,9 +1639,11 @@ function BudgetVoronoi() {
           resetAll={() => setStore(defaultState())}
           resetCategories={() => setCategories(buildTemplateCategories(household.people))}
           leftover={budget.leftover}
-          rules={rules}
-          setRules={setRules}
-          categories={categories}
+          legacyCount={legacyTransactions.length}
+          exportLegacy={exportLegacy}
+          clearLegacy={() => setStore((p) => ({ ...p, legacyTransactions: [] }))}
+          ledgerCount={ledger.rows.length}
+          clearLedger={() => setStore((p) => ({ ...p, ledger: Ledger.emptyLedger() }))}
         />
       )}
     </div>
@@ -2914,140 +2758,6 @@ function CompareRow({ label, then, now, invert = false }) {
   );
 }
 
-// ---- Spending: quick add, month progress, transaction list, import ----
-
-const PREF_KEY = "budget-telemetry:entry-prefs"; // last category / payer used, per device
-
-function readPrefs() {
-  try {
-    return JSON.parse(localStorage.getItem(PREF_KEY)) || {};
-  } catch {
-    return {};
-  }
-}
-function writePrefs(p) {
-  try {
-    localStorage.setItem(PREF_KEY, JSON.stringify(p));
-  } catch {
-    /* not critical */
-  }
-}
-
-const categoryName = (id, categories) => categories.find((c) => c.id === id)?.name || "Uncategorised";
-
-function CategorySelect({ value, categories, onChange, id, label, includeNone = true, className = "field-input" }) {
-  return (
-    <select id={id} aria-label={label} className={className} value={value || ""} onChange={(e) => onChange(e.target.value || null)}>
-      {includeNone && <option value="">Uncategorised</option>}
-      {GROUPS.map((g) => {
-        const inGroup = categories.filter((c) => c.group === g);
-        if (!inGroup.length) return null;
-        return (
-          <optgroup key={g} label={g}>
-            {inGroup.map((c) => (
-              <option key={c.id} value={c.id}>{c.name || "Unnamed"}</option>
-            ))}
-          </optgroup>
-        );
-      })}
-    </select>
-  );
-}
-
-// Fast entry: amount first, remembers the last category. Shared bills are entered in
-// full; the hint shows your share.
-function QuickAddForm({ categories, share, onAdd, compact = false }) {
-  const prefs = readPrefs();
-  const validCat = (id) => (categories.some((c) => c.id === id) ? id : null);
-  const [amount, setAmount] = useState("");
-  const [categoryId, setCategoryId] = useState(validCat(prefs.categoryId));
-  const [description, setDescription] = useState("");
-  const [date, setDate] = useState(todayISO());
-  const [note, setNote] = useState(null);
-  const cat = categories.find((c) => c.id === categoryId);
-  const frac = cat ? splitFraction(cat.split, share) : 1;
-  const typed = parseAmount(amount);
-  const amountRef = useRef(null);
-
-  const submit = (e) => {
-    e.preventDefault();
-    const value = parseAmount(amount);
-    if (!value || value <= 0) {
-      setNote({ ok: false, text: "Enter an amount first." });
-      amountRef.current?.focus();
-      return;
-    }
-    onAdd({ id: newId("t"), date, amount: Math.round(value * 100) / 100, description: description.trim(), categoryId: validCat(categoryId), paidBy: null });
-    writePrefs({ categoryId });
-    setNote({
-      ok: true,
-      text: `Added ${fmtCents(value)} to ${categoryName(categoryId, categories)}${frac < 1 ? ` — your share ${fmtCents(value * frac)}` : ""}.`,
-    });
-    setAmount("");
-    setDescription("");
-    amountRef.current?.focus();
-  };
-
-  return (
-    <form className="panel fade-up" onSubmit={submit} style={{ marginBottom: 18 }}>
-      <CornerBrackets />
-      <div className="panel-title">Add a purchase</div>
-      <div className="qa-grid">
-        <div className="qa-amount">
-          <label className="field-label" htmlFor="qa-amount">Amount</label>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span className="mono" style={{ color: ACCENT, fontSize: 18 }}>$</span>
-            <input
-              id="qa-amount"
-              ref={amountRef}
-              type="text"
-              inputMode="decimal"
-              autoComplete="off"
-              placeholder="0.00"
-              value={amount}
-              onChange={(e) => {
-                setAmount(e.target.value);
-                setNote(null);
-              }}
-              className="field-input mono"
-              style={{ fontSize: 18, fontWeight: 600 }}
-            />
-          </div>
-        </div>
-        <div>
-          <label className="field-label" htmlFor="qa-cat">Category</label>
-          <CategorySelect id="qa-cat" value={categoryId} categories={categories} onChange={setCategoryId} />
-          {frac < 1 && (
-            <div style={{ fontSize: 12.5, color: "#8E9AAD", marginTop: 4 }}>
-              Enter the whole bill — your share is {pct(frac)}
-              {typed > 0 ? ` (${fmtCents(typed * frac)})` : ""}.
-            </div>
-          )}
-        </div>
-        <div className="qa-desc">
-          <label className="field-label" htmlFor="qa-desc">What was it? (optional)</label>
-          <input id="qa-desc" type="text" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="e.g. Costco" className="field-input" />
-        </div>
-        {!compact && (
-          <div>
-            <label className="field-label" htmlFor="qa-date">Date</label>
-            <input id="qa-date" type="date" value={date} onChange={(e) => setDate(e.target.value || todayISO())} className="field-input" />
-          </div>
-        )}
-      </div>
-      <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 14, flexWrap: "wrap" }}>
-        <button type="submit" className="text-btn primary">+ Add</button>
-        {note && (
-          <span role="status" style={{ fontSize: 13.5, color: note.ok ? GREEN : RED }}>
-            {note.ok ? "✓ " : ""}
-            {note.text}
-          </span>
-        )}
-      </div>
-    </form>
-  );
-}
-
 const fmtCents = (n) => {
   const s = Math.abs(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   return `${n < 0 ? "-" : ""}$${s}`;
@@ -3133,109 +2843,6 @@ function MonthProgress({ stats, monthKey, onPick, activeId }) {
   );
 }
 
-function TransactionEditor({ tx, categories, update, onDelete, onDone }) {
-  return (
-    <div className="editor" style={{ marginLeft: 0 }}>
-      <div className="editor-grid">
-        <div>
-          <label className="field-label" htmlFor={`txa-${tx.id}`}>Amount (whole bill)</label>
-          <MoneyInput id={`txa-${tx.id}`} value={tx.amount} step={0.01} onChange={(v) => update({ amount: v })} label="Amount" />
-        </div>
-        <div>
-          <label className="field-label" htmlFor={`txd-${tx.id}`}>Date</label>
-          <input id={`txd-${tx.id}`} type="date" className="field-input" value={tx.date} onChange={(e) => e.target.value && update({ date: e.target.value })} />
-        </div>
-        <div>
-          <label className="field-label" htmlFor={`txc-${tx.id}`}>Category</label>
-          <CategorySelect id={`txc-${tx.id}`} value={tx.categoryId} categories={categories} onChange={(v) => update({ categoryId: v })} />
-        </div>
-      </div>
-      <label className="field-label" htmlFor={`txn-${tx.id}`}>Description</label>
-      <input id={`txn-${tx.id}`} type="text" className="field-input" value={tx.description} onChange={(e) => update({ description: e.target.value })} />
-      <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-        <button type="button" className="text-btn" onClick={onDone}>Done</button>
-        <button type="button" className="text-btn danger" onClick={onDelete} style={{ marginLeft: "auto" }}>Delete</button>
-      </div>
-    </div>
-  );
-}
-
-function TransactionList({ transactions, categories, share, monthKey, filterCat, setFilterCat, updateTx, deleteTx }) {
-  const [query, setQuery] = useState("");
-  const [openId, setOpenId] = useState(null);
-  const ids = new Set(categories.map((c) => c.id));
-  const catById = new Map(categories.map((c) => [c.id, c]));
-
-  const q = query.trim().toLowerCase();
-  const list = transactions
-    .filter((t) => t.date.startsWith(monthKey))
-    .filter((t) => {
-      if (filterCat === UNCATEGORIZED) return !ids.has(t.categoryId);
-      return !filterCat || t.categoryId === filterCat;
-    })
-    .filter((t) => !q || t.description.toLowerCase().includes(q) || categoryName(t.categoryId, categories).toLowerCase().includes(q))
-    .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
-  const total = list.reduce((s, t) => s + t.amount, 0);
-  const myTotal = list.reduce((s, t) => s + txShare(t, catById, share), 0);
-
-  return (
-    <div className="panel fade-up">
-      <CornerBrackets />
-      <div className="panel-title">Purchases in {monthLabel(monthKey)}</div>
-      <div className="filter-row">
-        <input type="search" className="field-input" placeholder="Search" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search purchases" />
-        <select className="field-input" value={filterCat || ""} onChange={(e) => setFilterCat(e.target.value || null)} aria-label="Filter by category">
-          <option value="">All categories</option>
-          <option value={UNCATEGORIZED}>Uncategorised</option>
-          {categories.map((c) => (
-            <option key={c.id} value={c.id}>{c.name || "Unnamed"}</option>
-          ))}
-        </select>
-      </div>
-      <div style={{ fontSize: 13, color: "#9AA6BA", margin: "10px 0 6px" }}>
-        {list.length} purchase{list.length === 1 ? "" : "s"} · <span className="mono" style={{ color: "#E7ECF2" }}>{fmtCents(total)}</span>
-        {Math.abs(myTotal - total) > 0.005 && <> · your share <span className="mono" style={{ color: ACCENT }}>{fmtCents(myTotal)}</span></>}
-        {(filterCat || q) && (
-          <button type="button" className="link-btn" style={{ padding: "0 0 0 10px", minHeight: 0 }} onClick={() => { setFilterCat(null); setQuery(""); }}>
-            Clear filters
-          </button>
-        )}
-      </div>
-      {list.length === 0 && <div style={{ fontSize: 13.5, color: "#8E9AAD", padding: "12px 0" }}>Nothing here yet.</div>}
-      {list.map((t) => {
-        const open = openId === t.id;
-        const known = ids.has(t.categoryId);
-        const cat = catById.get(t.categoryId);
-        const frac = cat ? splitFraction(cat.split, share) : 1;
-        return (
-          <div key={t.id} className={`tx-row${open ? " is-open" : ""}`}>
-            <button type="button" className="tx-main" onClick={() => setOpenId(open ? null : t.id)} aria-expanded={open}>
-              <span className="tx-date mono">{shortDate(t.date)}</span>
-              <span className="tx-text">
-                <span className="tx-desc">{t.description || categoryName(t.categoryId, categories)}</span>
-                <span className="tx-meta" style={{ color: known ? "#8E9AAD" : "#FFC145" }}>
-                  {categoryName(t.categoryId, categories)}
-                  {frac < 1 && ` · your share ${fmtCents(t.amount * frac)}`}
-                </span>
-              </span>
-              <span className="tx-amt mono" style={{ color: t.amount < 0 ? GREEN : "#E7ECF2" }}>{fmtCents(t.amount)}</span>
-            </button>
-            {open && (
-              <TransactionEditor
-                tx={t}
-                categories={categories}
-                update={(patch) => updateTx(t.id, patch)}
-                onDelete={() => { setOpenId(null); deleteTx(t.id); }}
-                onDone={() => setOpenId(null)}
-              />
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
 function UndoToast({ toast, onUndo, onClose }) {
   useEffect(() => {
     if (!toast) return;
@@ -3253,16 +2860,669 @@ function UndoToast({ toast, onUndo, onClose }) {
   );
 }
 
-// ---- Bank CSV import: pick file -> check columns -> review & categorise ----
+// ---- Spending: imported expense ledger (logic lives in ledger.js as window.Ledger) ----
 
-function ImportWizard({ categories, transactions, rules, onImport, onClose }) {
+const categoryName = (id, categories) => categories.find((c) => c.id === id)?.name || "Uncategorised";
+
+// Fixed categorical order (taxonomy group order) — validated for CVD separation and
+// contrast on the app's dark surface. Colour follows the group, never its rank.
+const SPEND_GROUP_COLORS = {
+  food_drink: "#338ced",
+  shopping: "#e76624",
+  transport: "#00a888",
+  lifestyle_leisure: "#d28e05",
+  health_wellbeing: "#e24d8b",
+  general_living: "#0aac23",
+  business: "#9887ef",
+  [Ledger.UNCAT]: "#6B7686",
+};
+const SPEND_GROUP_ORDER = [...Ledger.GROUPS.map((g) => g.id), Ledger.UNCAT];
+const groupLabel = (id) => (Ledger.GROUP[id] ? Ledger.GROUP[id].label : "Uncategorised");
+const catLabel = (id) => (id && Ledger.CATEGORY[id] ? Ledger.CATEGORY[id].label : "Uncategorised");
+const groupOfCat = (id) => (id && Ledger.CATEGORY[id] ? Ledger.CATEGORY[id].group_id : Ledger.UNCAT);
+const catColor = (id) => SPEND_GROUP_COLORS[groupOfCat(id)];
+const fmtMinor = (c) => fmtCents(c / 100);
+const fmtMinor0 = (c) => fmt(c / 100);
+const EMPTY_MONTH = { total: 0, personal: 0, business: 0, unallocated: 0, byCategory: {}, byGroup: {}, count: 0 };
+const INK = "#E7ECF2";
+const INK2 = "#9AA6BA";
+const INK3 = "#8E9AAD";
+const UP_COLOR = "#e76624"; // diverging: more spending
+const DOWN_COLOR = "#338ced"; // diverging: less spending
+
+// Axis ticks: $500, $1k, $1.5k — never two ticks with the same label.
+const fmtAxisDollars = (v) => (Math.abs(v) >= 1000 ? `$${+(v / 1000).toFixed(Math.abs(v) % 1000 ? 1 : 0)}k` : `$${Math.round(v)}`);
+
+function monthList(from, to) {
+  const out = [];
+  if (!from || !to || from > to) return out;
+  for (let m = from; m <= to && out.length < 240; m = shiftMonth(m, 1)) out.push(m);
+  return out;
+}
+
+// Average of the given months' totals, counting only complete months that have data.
+function fullMonthAverage(months, byMonth, partial, pick = (m) => m.total) {
+  const full = months.filter((m) => !partial.has(m) && byMonth[m]);
+  if (!full.length) return null;
+  return full.reduce((s, m) => s + pick(byMonth[m]), 0) / full.length;
+}
+
+function DeltaText({ now, then, label }) {
+  if (then === null || then === undefined) return null;
+  const d = now - then;
+  if (Math.abs(d) < 50) return <span style={{ color: INK3 }}>≈ {label}</span>;
+  const pctTxt = then > 0 ? ` (${d > 0 ? "+" : "−"}${Math.round((Math.abs(d) / then) * 100)}%)` : "";
+  return (
+    <span style={{ color: "#B9C4D6" }}>
+      {d > 0 ? "▲" : "▼"} {fmtMinor0(Math.abs(d))}
+      {pctTxt} vs {label}
+    </span>
+  );
+}
+
+function PartialBadge({ show }) {
+  if (!show) return null;
+  return <span className="badge warn" title="Not every day of this month is covered by your imports yet">partial month</span>;
+}
+
+// ---- Monthly trend: stacked bars by group ----
+function SpendTrendChart({ months, byMonth, pendingByMonth, partial, selected, onSelect }) {
+  const [ref, width] = useElementWidth();
+  const [hover, setHover] = useState(null);
+  const W = Math.max(300, width);
+  const H = 260;
+  const PADL = 50, PADR = 8, PADT = 18, PADB = 40;
+  const totals = months.map((m) => (byMonth[m] ? Math.max(0, byMonth[m].total) : 0) + (pendingByMonth[m] ? Math.max(0, pendingByMonth[m].total) : 0));
+  const max = Math.max(1, ...totals);
+  const x = d3.scaleBand().domain(months).range([PADL, W - PADR]).padding(months.length > 8 ? 0.22 : 0.34);
+  const y = d3.scaleLinear().domain([0, max * 1.08]).nice(4).range([H - PADB, PADT]);
+  const avg = fullMonthAverage(months, byMonth, partial);
+  const present = SPEND_GROUP_ORDER.filter((g) => months.some((m) => byMonth[m] && byMonth[m].byGroup[g] > 0));
+  const bw = x.bandwidth();
+  const labelEvery = Math.ceil(months.length / Math.max(1, Math.floor((W - PADL) / 56)));
+
+  const topRounded = (x0, y0, w, h, r) => {
+    const rr = Math.min(r, w / 2, h);
+    return `M${x0},${y0 + h}V${y0 + rr}Q${x0},${y0} ${x0 + rr},${y0}H${x0 + w - rr}Q${x0 + w},${y0} ${x0 + w},${y0 + rr}V${y0 + h}Z`;
+  };
+
+  const hm = hover && byMonth[hover] ? byMonth[hover] : null;
+  const hp = hover && pendingByMonth[hover] ? pendingByMonth[hover].total : 0;
+  const tipLeft = hover ? Math.min(Math.max(0, x(hover) + bw / 2 - 110), W - 220) : 0;
+
+  return (
+    <div ref={ref} style={{ position: "relative", width: "100%" }}>
+      <svg viewBox={`0 0 ${W} ${H}`} width={W} height={H} style={{ display: "block", maxWidth: "100%" }} role="img" aria-label="Posted spending per month, stacked by group">
+        <defs>
+          <pattern id="spend-hatch" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)">
+            <line x1="0" y1="0" x2="0" y2="6" stroke="#05070A" strokeWidth="2" strokeOpacity="0.55" />
+          </pattern>
+        </defs>
+        {y.ticks(4).map((v) => (
+          <g key={v}>
+            <line x1={PADL} x2={W - PADR} y1={y(v)} y2={y(v)} stroke="rgba(51,214,255,0.10)" />
+            <text x={PADL - 8} y={y(v) + 4} textAnchor="end" fontSize={11.5} fill={INK3} fontFamily="'JetBrains Mono', monospace">
+              {fmtAxisDollars(v / 100)}
+            </text>
+          </g>
+        ))}
+        {months.map((m, i) => {
+          const mb = byMonth[m];
+          const x0 = x(m);
+          let acc = 0;
+          const segs = mb ? SPEND_GROUP_ORDER.filter((g) => mb.byGroup[g] > 0) : [];
+          const isSel = m === selected;
+          const pend = pendingByMonth[m] ? Math.max(0, pendingByMonth[m].total) : 0;
+          const postedTop = y(mb ? Math.max(0, mb.total) : 0);
+          return (
+            <g key={m}>
+              {isSel && <rect x={x0 - bw * 0.18} y={PADT - 6} width={bw * 1.36} height={H - PADB - PADT + 6} fill="rgba(51,214,255,0.07)" rx={3} />}
+              {segs.map((g, j) => {
+                const v = mb.byGroup[g];
+                const yTop = y(acc + v);
+                const yBot = y(acc);
+                acc += v;
+                const h = Math.max(0, yBot - yTop - (j > 0 ? 2 : 0)); // 2px surface gap between segments
+                const isTop = j === segs.length - 1;
+                return isTop ? (
+                  <path key={g} d={topRounded(x0, yTop, bw, h, 4)} fill={SPEND_GROUP_COLORS[g]} />
+                ) : (
+                  <rect key={g} x={x0} y={yTop} width={bw} height={h} fill={SPEND_GROUP_COLORS[g]} />
+                );
+              })}
+              {partial.has(m) && mb && mb.total > 0 && <rect x={x0} y={postedTop} width={bw} height={y(0) - postedTop} fill="url(#spend-hatch)" />}
+              {pend > 0 && (
+                <rect x={x0 + 1} y={y((mb ? Math.max(0, mb.total) : 0) + pend)} width={bw - 2} height={Math.max(1, postedTop - y((mb ? Math.max(0, mb.total) : 0) + pend) - 2)} fill="none" stroke={INK2} strokeDasharray="3 3" rx={3} />
+              )}
+              {i % labelEvery === 0 && (
+                <text x={x0 + bw / 2} y={H - PADB + 16} textAnchor="middle" fontSize={11.5} fill={isSel ? ACCENT : INK3} fontWeight={isSel ? 700 : 400} fontFamily="'JetBrains Mono', monospace">
+                  {shortMonth(m)}
+                </text>
+              )}
+              {partial.has(m) && i % labelEvery === 0 && (
+                <text x={x0 + bw / 2} y={H - PADB + 30} textAnchor="middle" fontSize={10.5} fill="#FFC145">
+                  partial
+                </text>
+              )}
+              <rect
+                x={x0 - (x.step() - bw) / 2}
+                y={PADT}
+                width={x.step()}
+                height={H - PADB - PADT}
+                fill="transparent"
+                style={{ cursor: "pointer" }}
+                onMouseEnter={() => setHover(m)}
+                onMouseLeave={() => setHover(null)}
+                onClick={() => onSelect(m)}
+              >
+                <title>{`${monthLabel(m)}: ${fmtMinor0(mb ? mb.total : 0)}`}</title>
+              </rect>
+            </g>
+          );
+        })}
+        {avg !== null && avg > 0 && (
+          <g pointerEvents="none">
+            <line x1={PADL} x2={W - PADR} y1={y(avg)} y2={y(avg)} stroke={INK} strokeOpacity={0.7} strokeDasharray="5 4" strokeWidth={1.5} />
+            <text x={W - PADR - 4} y={y(avg) - 6} textAnchor="end" fontSize={11.5} fill={INK} fontFamily="'JetBrains Mono', monospace">
+              avg {fmtMinor0(avg)} (full months)
+            </text>
+          </g>
+        )}
+        <line x1={PADL} x2={W - PADR} y1={y(0)} y2={y(0)} stroke="rgba(51,214,255,0.3)" />
+      </svg>
+      {hover && (
+        <div className="chart-tip" style={{ left: tipLeft, top: 0 }}>
+          <div style={{ fontWeight: 600, marginBottom: 4 }}>
+            {monthLabel(hover)} {partial.has(hover) && <span style={{ color: "#FFC145", fontWeight: 400 }}>· partial</span>}
+          </div>
+          {hm ? (
+            SPEND_GROUP_ORDER.filter((g) => hm.byGroup[g]).map((g) => (
+              <div key={g} className="tip-row">
+                <span><span className="swatch" style={{ background: SPEND_GROUP_COLORS[g] }} />{groupLabel(g)}</span>
+                <span className="mono">{fmtMinor0(hm.byGroup[g])}</span>
+              </div>
+            ))
+          ) : (
+            <div style={{ color: INK3 }}>No posted spending</div>
+          )}
+          <div className="tip-row" style={{ borderTop: "1px solid rgba(51,214,255,0.2)", marginTop: 4, paddingTop: 4 }}>
+            <span>Posted total</span>
+            <span className="mono">{fmtMinor0(hm ? hm.total : 0)}</span>
+          </div>
+          {hp > 0 && (
+            <div className="tip-row" style={{ color: INK2 }}>
+              <span>Pending (not counted)</span>
+              <span className="mono">{fmtMinor0(hp)}</span>
+            </div>
+          )}
+        </div>
+      )}
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 14px", marginTop: 8 }}>
+        {present.map((g) => (
+          <LegendChip key={g} color={SPEND_GROUP_COLORS[g]} label={groupLabel(g)} />
+        ))}
+        {months.some((m) => pendingByMonth[m]) && <span style={{ fontSize: 12, color: INK2 }}>┆ dashed = pending</span>}
+        {months.some((m) => partial.has(m)) && <span style={{ fontSize: 12, color: INK2 }}>▨ hatched = partial month</span>}
+      </div>
+    </div>
+  );
+}
+
+// ---- Category breakdown for one month (with deltas) ----
+function CategoryBreakdown({ monthKey, cur, prev, avgByCat, onPick, activeCat }) {
+  const rows = Object.keys(cur.byCategory)
+    .map((id) => ({ id, v: cur.byCategory[id] || 0, p: prev ? prev.byCategory[id] || 0 : null, a: avgByCat ? avgByCat[id] || 0 : null }))
+    .filter((r) => r.v !== 0)
+    .sort((a, b) => b.v - a.v);
+  // Categories you spent on last month but not this month — named in one line, not listed as $0 rows.
+  const dropped = prev ? Object.keys(prev.byCategory).filter((id) => prev.byCategory[id] > 0 && !cur.byCategory[id]) : [];
+  const max = Math.max(1, ...rows.map((r) => r.v));
+  if (!rows.length) return <Empty>No posted spending in {monthLabel(monthKey)}.</Empty>;
+  return (
+    <div>
+      {rows.map((r) => {
+        const cat = r.id === Ledger.UNCAT ? null : r.id;
+        const active = activeCat === r.id;
+        return (
+          <button key={r.id} type="button" className={`cat-row${active ? " is-active" : ""}`} onClick={() => onPick(active ? null : r.id)} aria-pressed={active}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "baseline" }}>
+              <span style={{ fontSize: 13.5, color: INK, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                <span className="swatch" style={{ background: catColor(cat) }} />
+                {catLabel(cat)}
+              </span>
+              <span className="mono" style={{ fontSize: 13, color: INK, flexShrink: 0 }}>{fmtMinor0(r.v)}</span>
+            </div>
+            <div className="hbar">
+              <div style={{ width: `${Math.max(0, (r.v / max) * 100)}%`, background: catColor(cat) }} />
+            </div>
+            <div style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 12, textAlign: "left" }}>
+              {r.p !== null && <DeltaText now={r.v} then={r.p} label="last month" />}
+              {r.a !== null && <DeltaText now={r.v} then={r.a} label="3-mo avg" />}
+            </div>
+          </button>
+        );
+      })}
+      {dropped.length > 0 && (
+        <div style={{ fontSize: 12.5, color: INK3, marginTop: 8, lineHeight: 1.5 }}>
+          Nothing this month in: {dropped.map((id) => `${catLabel(id === Ledger.UNCAT ? null : id)} (${fmtMinor0(prev.byCategory[id])} last month)`).join(", ")}.
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---- Month vs month: diverging bars per category ----
+function MonthCompare({ dataMonths, byMonth, partial, defaultA, defaultB }) {
+  const [a, setA] = useState(defaultA);
+  const [b, setB] = useState(defaultB);
+  useEffect(() => {
+    setA(defaultA);
+    setB(defaultB);
+  }, [defaultA, defaultB]);
+  const A = byMonth[a] || EMPTY_MONTH;
+  const B = byMonth[b] || EMPTY_MONTH;
+  const ids = [...new Set([...Object.keys(A.byCategory), ...Object.keys(B.byCategory)])];
+  const rows = ids.map((id) => ({ id, a: A.byCategory[id] || 0, b: B.byCategory[id] || 0 })).map((r) => ({ ...r, d: r.b - r.a })).filter((r) => r.a || r.b).sort((x, y) => Math.abs(y.d) - Math.abs(x.d));
+  const max = Math.max(1, ...rows.map((r) => Math.abs(r.d)));
+  const totalD = B.total - A.total;
+  const opts = dataMonths.slice().reverse();
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 10 }}>
+        <select className="field-input" style={{ width: "auto" }} value={a || ""} onChange={(e) => setA(e.target.value)} aria-label="First month">
+          {opts.map((m) => <option key={m} value={m}>{monthLabel(m)}{partial.has(m) ? " (partial)" : ""}</option>)}
+        </select>
+        <span style={{ color: INK2 }}>→</span>
+        <select className="field-input" style={{ width: "auto" }} value={b || ""} onChange={(e) => setB(e.target.value)} aria-label="Second month">
+          {opts.map((m) => <option key={m} value={m}>{monthLabel(m)}{partial.has(m) ? " (partial)" : ""}</option>)}
+        </select>
+      </div>
+      <div style={{ fontSize: 14, color: INK, marginBottom: 4 }}>
+        {fmtMinor0(A.total)} → {fmtMinor0(B.total)}{" "}
+        <span className="mono" style={{ color: INK2 }}>
+          ({totalD >= 0 ? "+" : "−"}{fmtMinor0(Math.abs(totalD))}{A.total > 0 ? `, ${totalD >= 0 ? "+" : "−"}${Math.round((Math.abs(totalD) / A.total) * 100)}%` : ""})
+        </span>
+      </div>
+      {(partial.has(a) || partial.has(b)) && <div style={{ fontSize: 12.5, color: "#FFC145", marginBottom: 6 }}>One of these months is partial, so the comparison understates it.</div>}
+      <div style={{ display: "flex", gap: 14, fontSize: 12, color: INK2, margin: "6px 0 8px" }}>
+        <span><span className="swatch" style={{ background: DOWN_COLOR }} />spent less</span>
+        <span><span className="swatch" style={{ background: UP_COLOR }} />spent more</span>
+      </div>
+      {rows.map((r) => {
+        const cat = r.id === Ledger.UNCAT ? null : r.id;
+        const w = (Math.abs(r.d) / max) * 50;
+        return (
+          <div key={r.id} className="div-row" title={`${catLabel(cat)}: ${fmtMinor0(r.a)} → ${fmtMinor0(r.b)}`}>
+            <span className="div-label">{catLabel(cat)}</span>
+            <span className="div-track">
+              <span className="div-mid" />
+              {r.d !== 0 && (
+                <span
+                  className="div-bar"
+                  style={{ left: r.d > 0 ? "50%" : `${50 - w}%`, width: `${w}%`, background: r.d > 0 ? UP_COLOR : DOWN_COLOR, borderRadius: r.d > 0 ? "0 4px 4px 0" : "4px 0 0 4px" }}
+                />
+              )}
+            </span>
+            <span className="mono div-val">
+              {r.d >= 0 ? "+" : "−"}{fmtMinor0(Math.abs(r.d))}
+              {r.a > 0 && <span style={{ color: INK3 }}> {r.d >= 0 ? "+" : "−"}{Math.round((Math.abs(r.d) / r.a) * 100)}%</span>}
+            </span>
+          </div>
+        );
+      })}
+      {!rows.length && <Empty>No posted spending in either month.</Empty>}
+    </div>
+  );
+}
+
+// ---- Small multiples: one sparkline per category ----
+function Sparkline({ values, months, partial, color, max }) {
+  const W = 160, H = 38, P = 4;
+  const xs = (i) => (values.length < 2 ? W / 2 : P + (i / (values.length - 1)) * (W - 2 * P));
+  const ys = (v) => H - P - (max > 0 ? (Math.max(0, v) / max) * (H - 2 * P) : 0);
+  const pts = values.map((v, i) => `${xs(i)},${ys(v)}`).join(" ");
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: H, display: "block" }} aria-hidden="true">
+      <line x1={P} x2={W - P} y1={H - P} y2={H - P} stroke="rgba(51,214,255,0.15)" />
+      {values.length > 1 && <polyline points={pts} fill="none" stroke={color} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />}
+      {values.map((v, i) => (
+        <circle key={months[i]} cx={xs(i)} cy={ys(v)} r={i === values.length - 1 ? 4 : 2.5} fill={partial.has(months[i]) ? "#05070A" : color} stroke={color} strokeWidth={1.5}>
+          <title>{`${monthLabel(months[i])}: ${fmtMinor0(v)}${partial.has(months[i]) ? " (partial)" : ""}`}</title>
+        </circle>
+      ))}
+    </svg>
+  );
+}
+
+function CategoryTrends({ months, byMonth, partial, onPick }) {
+  const ids = [...new Set(months.flatMap((m) => (byMonth[m] ? Object.keys(byMonth[m].byCategory) : [])))];
+  const rows = ids
+    .map((id) => {
+      const values = months.map((m) => (byMonth[m] && byMonth[m].byCategory[id]) || 0);
+      const total = values.reduce((s, v) => s + v, 0);
+      const avg = fullMonthAverage(months, byMonth, partial, (mb) => mb.byCategory[id] || 0);
+      return { id, values, total, avg };
+    })
+    .filter((r) => r.total !== 0)
+    .sort((a, b) => b.total - a.total);
+  if (!rows.length) return <Empty>No posted spending in this range.</Empty>;
+  return (
+    <div className="spark-grid">
+      {rows.map((r) => {
+        const cat = r.id === Ledger.UNCAT ? null : r.id;
+        return (
+          <button key={r.id} type="button" className="spark-cell" onClick={() => onPick(r.id)} title="Show these purchases">
+            <div style={{ fontSize: 13, color: INK, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+              <span className="swatch" style={{ background: catColor(cat) }} />
+              {catLabel(cat)}
+            </div>
+            <Sparkline values={r.values} months={months} partial={partial} color={catColor(cat)} max={Math.max(...r.values)} />
+            <div className="mono" style={{ fontSize: 12, color: INK2, display: "flex", justifyContent: "space-between" }}>
+              <span>{fmtMinor0(r.total)}</span>
+              <span>{r.avg !== null ? `avg ${fmtMinor0(r.avg)}/mo` : "—"}</span>
+            </div>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function TopMerchants({ rows, onSearch }) {
+  const [all, setAll] = useState(false);
+  const list = Ledger.merchantTotals(rows);
+  const shown = all ? list : list.slice(0, 10);
+  if (!list.length) return <Empty>No posted spending in this range.</Empty>;
+  return (
+    <div style={{ overflowX: "auto" }}>
+      <table className="data-table">
+        <thead>
+          <tr>
+            <th style={{ textAlign: "left" }}>Merchant</th>
+            <th style={{ textAlign: "right" }}>Visits</th>
+            <th style={{ textAlign: "right" }}>Total</th>
+            <th style={{ textAlign: "right" }}>Avg</th>
+          </tr>
+        </thead>
+        <tbody>
+          {shown.map((m) => (
+            <tr key={m.merchant} onClick={() => onSearch(m.merchant)} style={{ cursor: "pointer" }} title="Show these purchases">
+              <td>
+                <div style={{ color: INK }}>{m.merchant}</div>
+                <div style={{ fontSize: 12, color: INK3 }}>
+                  <span className="swatch" style={{ background: catColor(m.category_id) }} />
+                  {catLabel(m.category_id)}
+                </div>
+              </td>
+              <td className="mono" style={{ textAlign: "right" }}>{m.count}</td>
+              <td className="mono" style={{ textAlign: "right", color: INK }}>{fmtMinor0(m.total)}</td>
+              <td className="mono" style={{ textAlign: "right" }}>{m.count ? fmtMinor0(m.total / m.count) : "—"}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {list.length > 10 && (
+        <button type="button" className="link-btn" onClick={() => setAll(!all)}>{all ? "Show top 10" : `Show all ${list.length} merchants`}</button>
+      )}
+    </div>
+  );
+}
+
+function TaxonomySelect({ value, onChange, id, label, includeNone = true }) {
+  return (
+    <select id={id} className="field-input" value={value || ""} onChange={(e) => onChange(e.target.value || null)} aria-label={label}>
+      {includeNone && <option value="">Uncategorised</option>}
+      {Ledger.GROUPS.map((g) => (
+        <optgroup key={g.id} label={g.label}>
+          {g.categories.map(([cid, clabel]) => <option key={cid} value={cid}>{clabel}</option>)}
+        </optgroup>
+      ))}
+    </select>
+  );
+}
+
+function CategoryMapEditor({ categories, categoryMap, setMapping }) {
+  return (
+    <div>
+      <p style={{ margin: "0 0 10px", fontSize: 13, lineHeight: 1.5, color: INK2 }}>
+        Each imported category counts toward one Budget-tab category, so plan vs actual works. Business categories default to
+        "Not in budget" so they stay separate.
+      </p>
+      {Ledger.GROUPS.map((g) => (
+        <div key={g.id} style={{ marginBottom: 10 }}>
+          <div style={{ fontSize: 12.5, color: INK3, margin: "8px 0 4px" }}>
+            <span className="swatch" style={{ background: SPEND_GROUP_COLORS[g.id] }} />
+            {g.label}
+          </div>
+          {g.categories.map(([cid, clabel]) => (
+            <div key={cid} className="map-row">
+              <label htmlFor={`map-${cid}`} style={{ fontSize: 13.5, color: INK }}>{clabel}</label>
+              <select id={`map-${cid}`} className="field-input" value={categoryMap[cid] || ""} onChange={(e) => setMapping(cid, e.target.value || null)}>
+                <option value="">Not in budget</option>
+                {categories.map((c) => <option key={c.id} value={c.id}>{c.name || "Unnamed"}</option>)}
+              </select>
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ---- Review bucket ----
+function ReviewPanel({ ledger, setOverride, acceptProposed, dismissProposed }) {
+  const rows = ledger.rows
+    .filter((r) => Ledger.isSpend(r.transaction_type))
+    .map((r) => ({ raw: r, e: Ledger.effective(r) }))
+    .filter(({ raw, e }) => e.review_required || raw.proposed)
+    .sort((a, b) => (a.e.transaction_date < b.e.transaction_date ? 1 : -1));
+  const [all, setAll] = useState(false);
+  if (!rows.length) return <div style={{ fontSize: 13.5, color: INK2 }}>✓ Nothing to review.</div>;
+  const shown = all ? rows : rows.slice(0, 8);
+  return (
+    <div>
+      <p style={{ margin: "0 0 10px", fontSize: 13, color: INK2, lineHeight: 1.5 }}>
+        These are counted in your totals already. Confirm or fix each category; your choice is never overwritten by a later import.
+      </p>
+      {shown.map(({ raw, e }) => (
+        <div key={raw.uid} className="review-item">
+          <div style={{ display: "flex", gap: 10, alignItems: "baseline" }}>
+            <span className="mono" style={{ fontSize: 12.5, color: INK3, width: 52, flexShrink: 0 }}>{shortDate(e.transaction_date)}</span>
+            <span style={{ flex: 1, minWidth: 0, fontSize: 14, color: INK, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{e.merchant}</span>
+            <span className="mono" style={{ fontSize: 14, color: INK }}>{fmtMinor(e.amount_minor)}</span>
+          </div>
+          {e.notes && <div style={{ fontSize: 12.5, color: "#FFC145", margin: "4px 0 0 62px" }}>{e.notes}</div>}
+          {raw.proposed && (
+            <div style={{ fontSize: 12.5, color: INK2, margin: "4px 0 0 62px" }}>
+              A later import suggests <b style={{ color: INK }}>{catLabel(raw.proposed.category_id)}</b>.{" "}
+              <button type="button" className="link-btn" style={{ padding: 0, minHeight: 0 }} onClick={() => acceptProposed(raw.uid)}>Use it</button>{" · "}
+              <button type="button" className="link-btn" style={{ padding: 0, minHeight: 0 }} onClick={() => dismissProposed(raw.uid)}>Keep mine</button>
+            </div>
+          )}
+          <div style={{ display: "flex", gap: 8, alignItems: "center", margin: "8px 0 0 62px", flexWrap: "wrap" }}>
+            <div style={{ flex: "1 1 200px" }}>
+              <TaxonomySelect value={e.category_id} label={`Category for ${e.merchant}`} onChange={(v) => setOverride(raw.uid, { category_id: v, reviewed: v !== null })} />
+            </div>
+            {e.review_required && e.category_id && (
+              <button type="button" className="text-btn" onClick={() => setOverride(raw.uid, { reviewed: true })}>✓ Looks right</button>
+            )}
+          </div>
+        </div>
+      ))}
+      {rows.length > 8 && <button type="button" className="link-btn" onClick={() => setAll(!all)}>{all ? "Show fewer" : `Show all ${rows.length}`}</button>}
+    </div>
+  );
+}
+
+// ---- Full transaction list ----
+function LedgerTable({ ledger, monthKey, months, filter, setFilter, categoryMap, categories, setOverride, clearOverride }) {
+  const [openId, setOpenId] = useState(null);
+  const [scope, setScope] = useState("month");
+  const [sort, setSort] = useState("date");
+  const [limit, setLimit] = useState(150);
+  const q = filter.search.trim().toLowerCase();
+  const inScope = (m) => (scope === "month" ? m === monthKey : scope === "range" ? months.includes(m) : true);
+  const batchById = useMemo(() => new Map(ledger.batches.map((b) => [b.id, b])), [ledger.batches]);
+
+  let list = ledger.rows
+    .map((r) => ({ raw: r, e: Ledger.effective(r) }))
+    .filter(({ e }) => {
+      if (!inScope(e.transaction_date.slice(0, 7))) return false;
+      const spend = Ledger.isSpend(e.transaction_type);
+      if (!filter.showAll && (!spend || e.status === "pending")) return false;
+      if (filter.cat && (!spend || (e.category_id || Ledger.UNCAT) !== filter.cat)) return false;
+      if (filter.budgetCat) {
+        if (!spend || e.expense_type === "business") return false;
+        const mapped = (e.category_id && categoryMap[e.category_id]) || UNCATEGORIZED;
+        if (mapped !== filter.budgetCat) return false;
+      }
+      if (filter.reviewOnly && !e.review_required) return false;
+      if (q && !`${e.merchant} ${e.raw_description} ${catLabel(e.category_id)}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  const cmp = {
+    date: (a, b) => (a.e.transaction_date < b.e.transaction_date ? 1 : a.e.transaction_date > b.e.transaction_date ? -1 : 0),
+    amount: (a, b) => b.e.amount_minor - a.e.amount_minor,
+    merchant: (a, b) => a.e.merchant.localeCompare(b.e.merchant),
+  }[sort];
+  list = list.sort(cmp);
+  const spendTotal = list.filter(({ e }) => Ledger.isSpend(e.transaction_type) && e.status === "posted").reduce((s, { e }) => s + e.amount_minor, 0);
+  const active = filter.cat || filter.budgetCat || q || filter.reviewOnly;
+
+  return (
+    <div>
+      <div className="ledger-filters">
+        <input type="search" className="field-input" placeholder="Search merchant or description" value={filter.search} onChange={(e) => setFilter({ search: e.target.value })} aria-label="Search" />
+        <select className="field-input" value={filter.cat || ""} onChange={(e) => setFilter({ cat: e.target.value || null })} aria-label="Filter by category">
+          <option value="">All categories</option>
+          <option value={Ledger.UNCAT}>Uncategorised</option>
+          {Ledger.GROUPS.map((g) => (
+            <optgroup key={g.id} label={g.label}>
+              {g.categories.map(([cid, clabel]) => <option key={cid} value={cid}>{clabel}</option>)}
+            </optgroup>
+          ))}
+        </select>
+        <select className="field-input" value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort">
+          <option value="date">Newest first</option>
+          <option value="amount">Largest first</option>
+          <option value="merchant">Merchant A–Z</option>
+        </select>
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", margin: "10px 0 6px" }}>
+        <div className="seg" role="group" aria-label="Period">
+          {[["month", monthLabel(monthKey)], ["range", "Chart range"], ["all", "All time"]].map(([k, lbl]) => (
+            <button key={k} type="button" aria-pressed={scope === k} onClick={() => setScope(k)}>{lbl}</button>
+          ))}
+        </div>
+        <Toggle on={filter.reviewOnly} onClick={() => setFilter({ reviewOnly: !filter.reviewOnly })} label="Needs review" />
+        <Toggle on={filter.showAll} onClick={() => setFilter({ showAll: !filter.showAll })} label="Pending & payments" />
+      </div>
+      <div style={{ fontSize: 13, color: INK2, margin: "6px 0" }}>
+        {list.length} row{list.length === 1 ? "" : "s"} · posted spending <span className="mono" style={{ color: INK }}>{fmtMinor(spendTotal)}</span>
+        {filter.budgetCat && <span className="badge" style={{ marginLeft: 8 }}>Budget: {filter.budgetCat === UNCATEGORIZED ? "not in plan" : categoryName(filter.budgetCat, categories)}</span>}
+        {active && (
+          <button type="button" className="link-btn" style={{ padding: "0 0 0 10px", minHeight: 0 }} onClick={() => setFilter({ cat: null, budgetCat: null, search: "", reviewOnly: false })}>
+            Clear filters
+          </button>
+        )}
+      </div>
+      {list.length === 0 && <Empty>Nothing matches.</Empty>}
+      {list.slice(0, limit).map(({ raw, e }) => {
+        const open = openId === raw.uid;
+        const spend = Ledger.isSpend(e.transaction_type);
+        const acct = ledger.accounts[e.account_id];
+        return (
+          <div key={raw.uid} className={`tx-row${open ? " is-open" : ""}`} style={{ opacity: e.status === "pending" ? 0.7 : 1 }}>
+            <button type="button" className="tx-main" onClick={() => setOpenId(open ? null : raw.uid)} aria-expanded={open}>
+              <span className="tx-date mono">{shortDate(e.transaction_date)}</span>
+              <span className="tx-text">
+                <span className="tx-desc">{e.merchant}</span>
+                <span className="tx-meta" style={{ color: INK3 }}>
+                  {spend ? (
+                    <>
+                      <span className="swatch" style={{ background: catColor(e.category_id) }} />
+                      {catLabel(e.category_id)}
+                      {e.expense_type === "business" && " · business"}
+                    </>
+                  ) : (
+                    <>{Ledger.TX_TYPE_LABEL[e.transaction_type]} · not spending</>
+                  )}
+                  {e.status === "pending" && " · pending"}
+                  {e.review_required && <span style={{ color: "#FFC145" }}> · review</span>}
+                  {raw.override && raw.override.category_id !== undefined && " · edited"}
+                </span>
+              </span>
+              <span className="tx-amt mono" style={{ color: e.amount_minor < 0 ? GREEN : INK }}>{fmtMinor(e.amount_minor)}</span>
+            </button>
+            {open && (
+              <div className="editor">
+                <div className="detail-grid">
+                  <span>Description</span><span className="mono">{e.raw_description}</span>
+                  <span>Account</span><span>{acct ? acct.label : e.account_id}</span>
+                  <span>Date</span>
+                  <span>
+                    {e.transaction_date}
+                    {e.posting_date && ` (posted ${e.posting_date})`}
+                    {e.date_basis !== "transaction_date" && <span style={{ color: INK3 }}> · {e.date_basis === "posting_date_fallback" ? "posting date used" : "statement date"}</span>}
+                  </span>
+                  <span>Status</span><span>{e.status}</span>
+                  {spend && (<><span>Confidence</span><span>{e.classification_confidence}</span></>)}
+                  {e.notes && (<><span>Notes</span><span style={{ color: "#FFC145" }}>{e.notes}</span></>)}
+                  <span>Source</span>
+                  <span>
+                    {raw.sourceRefs.map((s, i) => {
+                      const b = batchById.get(s.batchId);
+                      const src = b && b.sources.find((x) => x.id === s.source_id);
+                      return (
+                        <div key={i}>
+                          {src ? src.label : s.source_id} · row {s.row}{s.page ? `, page ${s.page}` : ""}
+                          {b && <span style={{ color: INK3 }}> · {b.fileName || b.export_id}</span>}
+                        </div>
+                      );
+                    })}
+                  </span>
+                </div>
+                {spend && (
+                  <div style={{ marginTop: 10 }}>
+                    <label className="field-label" htmlFor={`cat-${raw.uid}`}>Category</label>
+                    <TaxonomySelect id={`cat-${raw.uid}`} value={e.category_id} label="Category" onChange={(v) => setOverride(raw.uid, { category_id: v, reviewed: v !== null })} />
+                    {raw.override && raw.override.category_id !== undefined && (
+                      <button type="button" className="link-btn" onClick={() => clearOverride(raw.uid)}>
+                        Reset to imported ({catLabel(raw.category_id)})
+                      </button>
+                    )}
+                    {raw.proposed && <div style={{ fontSize: 12.5, color: INK2, marginTop: 6 }}>Latest import suggested: {catLabel(raw.proposed.category_id)}</div>}
+                  </div>
+                )}
+                {raw.history.length > 0 && (
+                  <div style={{ marginTop: 10, fontSize: 12.5, color: INK2 }}>
+                    <div style={{ color: INK3, marginBottom: 2 }}>Changes from later imports</div>
+                    {raw.history.map((h, i) => (
+                      <div key={i} className="mono">
+                        {h.at.slice(0, 10)} · {h.field}: {String(h.field === "amount_minor" ? fmtMinor(h.from) : h.from)} → {String(h.field === "amount_minor" ? fmtMinor(h.to) : h.to)}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <button type="button" className="text-btn" style={{ marginTop: 12 }} onClick={() => setOpenId(null)}>Done</button>
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {list.length > limit && <button type="button" className="link-btn" onClick={() => setLimit(limit + 150)}>Show more ({list.length - limit} left)</button>}
+    </div>
+  );
+}
+
+// ---- Import dialog: pick JSON -> validate -> preview -> commit atomically ----
+function LedgerImportModal({ ledger, onApply, onClose }) {
   const [step, setStep] = useState("file");
   const [fileName, setFileName] = useState("");
-  const [rows, setRows] = useState([]);
-  const [hasHeader, setHasHeader] = useState(false);
-  const [map, setMap] = useState(null);
-  const [review, setReview] = useState([]);
-  const [error, setError] = useState(null);
+  const [data, setData] = useState(null);
+  const [check, setCheck] = useState(null);
+  const [plan, setPlan] = useState(null);
+  const [unlink, setUnlink] = useState(() => new Set());
 
   useEffect(() => {
     const onKey = (e) => e.key === "Escape" && onClose();
@@ -3271,234 +3531,191 @@ function ImportWizard({ categories, transactions, rules, onImport, onClose }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const body = hasHeader ? rows.slice(1) : rows;
-  const header = hasHeader ? rows[0] : null;
-  const colCount = Math.max(0, ...rows.map((r) => r.length));
-  const colName = (i) => (header && header[i] ? `${header[i]}` : `Column ${i + 1}`) + (body[0]?.[i] ? ` — e.g. "${String(body[0][i]).slice(0, 24)}"` : "");
-
-  const loadFile = async (file) => {
-    setError(null);
-    try {
-      const text = await file.text();
-      const parsed = parseCSV(text);
-      if (parsed.length === 0) throw new Error("empty");
-      const header0 = looksLikeHeader(parsed[0]);
-      const guess = guessColumns(parsed, header0);
-      const b = header0 ? parsed.slice(1) : parsed;
+  const pick = () => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json,application/json";
+    input.onchange = async (ev) => {
+      const file = ev.target.files?.[0];
+      if (!file) return;
       setFileName(file.name);
-      setRows(parsed);
-      setHasHeader(header0);
-      setMap({
-        ...guess,
-        dateFormat: guessDateFormat(b.map((r) => r[guess.date])),
-        sign: guess.mode === "single" && guess.amount != null ? guessSign(b, guess.amount) : "positive",
-      });
-      setStep("map");
-    } catch {
-      setError("Couldn't read that file. Make sure it's a .csv export from your bank.");
-    }
+      setStep("checking");
+      let parsed;
+      try {
+        parsed = JSON.parse(await file.text());
+      } catch {
+        setCheck({ ok: false, errors: ["This file isn't valid JSON."], warnings: [] });
+        setStep("errors");
+        return;
+      }
+      try {
+        const v = await Ledger.validateExport(parsed);
+        setCheck(v);
+        if (!v.ok) {
+          setStep("errors");
+          return;
+        }
+        setData(parsed);
+        setPlan(Ledger.planImport(ledger, parsed));
+        setUnlink(new Set());
+        setStep("preview");
+      } catch (err) {
+        setCheck({ ok: false, errors: [`Couldn't check this file: ${err && err.message ? err.message : err}`], warnings: [] });
+        setStep("errors");
+      }
+    };
+    input.click();
   };
 
-  // A real (hidden) input in the page — detached inputs are unreliable on some mobile browsers.
-  const fileRef = useRef(null);
-  const pickFile = () => {
-    if (fileRef.current) fileRef.current.value = "";
-    fileRef.current?.click();
+  const rowById = useMemo(() => new Map(ledger.rows.map((r) => [r.uid, r])), [ledger]);
+  const links = plan ? plan.items.filter((i) => i.kind === "pendingLink") : [];
+  const changed = plan ? plan.items.filter((i) => i.kind === "changed") : [];
+  const refused = plan ? plan.items.filter((i) => i.kind === "downgradeRefused") : [];
+  const nothing = plan && plan.counts.new + plan.counts.changed + plan.counts.pendingLink === 0;
+  const s = plan ? plan.summary : null;
+
+  const commit = () => {
+    const res = Ledger.applyImport(ledger, data, plan, { unlink, fileName });
+    onApply(res, data);
   };
-
-  const preview = map ? readImportRows(body, map) : [];
-  const mapReady = map && map.date != null && (map.mode === "single" ? map.amount != null : map.debit != null || map.credit != null);
-
-  const toReview = () => {
-    const existing = new Set(transactions.map(dupKey));
-    setReview(
-      preview.map((r, i) => {
-        const dup = existing.has(dupKey(r));
-        const moneyIn = r.amount < 0;
-        const s = suggestCategory(r.description, rules, categories);
-        return { ...r, key: i, include: !dup && !moneyIn, dup, moneyIn, categoryId: s.categoryId, via: s.via, manual: false };
-      })
-    );
-    setStep("review");
-  };
-
-  // Choosing a category teaches the app: other rows from the same merchant follow along
-  // (unless you've set them yourself), and the rule is saved for next time.
-  const setRowCategory = (key, categoryId) =>
-    setReview((rs) => {
-      const target = rs.find((r) => r.key === key);
-      const m = merchantKey(target.description);
-      return rs.map((r) => {
-        if (r.key === key) return { ...r, categoryId, manual: true, via: "you" };
-        if (m && !r.manual && merchantKey(r.description) === m) return { ...r, categoryId, via: "you" };
-        return r;
-      });
-    });
-
-  const chosen = review.filter((r) => r.include);
-  const finish = () => {
-    const txs = chosen.map((r) => ({ id: newId("t"), date: r.date, amount: r.amount, description: r.description, categoryId: r.categoryId, paidBy: null }));
-    const learned = review.filter((r) => r.manual && r.categoryId).map((r) => ({ match: merchantKey(r.description), categoryId: r.categoryId }));
-    onImport(txs, learned, {
-      skippedDup: review.filter((r) => r.dup && !r.include).length,
-      skippedIn: review.filter((r) => r.moneyIn && !r.include).length,
-    });
-  };
-
-  const setM = (patch) => setMap((m) => ({ ...m, ...patch }));
-  const colSelect = (field, label, allowNone = false) => (
-    <div>
-      <label className="field-label" htmlFor={`map-${field}`}>{label}</label>
-      <select id={`map-${field}`} className="field-input" value={map[field] ?? ""} onChange={(e) => setM({ [field]: e.target.value === "" ? null : Number(e.target.value) })}>
-        {allowNone && <option value="">(none)</option>}
-        {[...Array(colCount).keys()].map((i) => (
-          <option key={i} value={i}>{colName(i)}</option>
-        ))}
-      </select>
-    </div>
-  );
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" role="dialog" aria-modal="true" aria-label="Import bank transactions" onClick={(e) => e.stopPropagation()}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, marginBottom: 6 }}>
-          <div className="panel-title" style={{ margin: 0 }}>Import from your bank</div>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close import">✕</button>
+      <div className="modal" role="dialog" aria-modal="true" aria-label="Import spending" onClick={(e) => e.stopPropagation()}>
+        <CornerBrackets />
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
+          <div className="panel-title" style={{ margin: 0, flex: 1 }}>Import spending</div>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">✕</button>
         </div>
         <ol className="steps">
-          {["Choose file", "Check columns", "Review"].map((s, i) => (
-            <li key={s} aria-current={["file", "map", "review"][i] === step ? "step" : undefined}>{s}</li>
-          ))}
+          <li aria-current={step === "file" || step === "checking" ? "step" : undefined}>Choose file</li>
+          <li aria-current={step === "errors" ? "step" : undefined}>Check</li>
+          <li aria-current={step === "preview" ? "step" : undefined}>Review & import</li>
         </ol>
 
-        {step === "file" && (
+        {(step === "file" || step === "checking") && (
           <div>
-            <p style={{ fontSize: 14, color: "#B9C4D6", lineHeight: 1.55, marginTop: 0 }}>
-              Download your account or credit-card activity as a <strong>CSV</strong> file from online banking (most
-              Canadian banks offer this under "Download transactions"), then choose it here. Nothing leaves this device.
+            <p style={{ fontSize: 14, lineHeight: 1.6, color: "#B9C4D6", marginTop: 0 }}>
+              Choose the <b>.json</b> export your import chat produced (schema v{Ledger.SCHEMA_VERSION}). It's checked line by line:
+              structure, categories, every transaction ID, and the totals must add up exactly. Nothing is saved until you confirm, and
+              nothing leaves this device.
             </p>
-            <button type="button" className="text-btn primary" onClick={pickFile}>Choose CSV file…</button>
-            <input
-              ref={fileRef}
-              type="file"
-              accept=".csv,text/csv,text/plain"
-              style={{ display: "none" }}
-              onChange={(e) => e.target.files?.[0] && loadFile(e.target.files[0])}
-            />
-            {error && <p role="alert" style={{ color: RED, fontSize: 13.5 }}>{error}</p>}
+            <button type="button" className="text-btn primary" onClick={pick} disabled={step === "checking"}>
+              {step === "checking" ? "Checking…" : "Choose JSON file"}
+            </button>
           </div>
         )}
 
-        {step === "map" && map && (
+        {step === "errors" && check && (
           <div>
-            <p style={{ fontSize: 13.5, color: "#9AA6BA", marginTop: 0 }}>
-              {fileName} · {body.length} rows. Check these guesses against the preview below.
-            </p>
-            <label className="check-row">
-              <input type="checkbox" checked={hasHeader} onChange={(e) => setHasHeader(e.target.checked)} />
-              First row is column names
-            </label>
-            <div className="editor-grid">
-              {colSelect("date", "Date column")}
-              {colSelect("desc", "Description column", true)}
-              <div>
-                <label className="field-label" htmlFor="map-mode">Amounts are in</label>
-                <select id="map-mode" className="field-input" value={map.mode} onChange={(e) => setM({ mode: e.target.value })}>
-                  <option value="single">One column (+/−)</option>
-                  <option value="split">Separate money-out / money-in columns</option>
-                </select>
+            <p style={{ color: RED, fontSize: 14, marginTop: 0 }}>✕ {fileName || "This file"} can't be imported. Nothing was changed.</p>
+            <div className="review-list" style={{ padding: 10, fontSize: 13, lineHeight: 1.5 }}>
+              {check.errors.map((e, i) => (
+                <div key={i} style={{ marginBottom: 6, color: "#E7B4BE" }}>• {e}</div>
+              ))}
+            </div>
+            <p style={{ fontSize: 13, color: INK2 }}>Ask the import chat to fix these and regenerate the file (IDs and totals must be computed with code, not typed).</p>
+            <button type="button" className="text-btn" onClick={pick}>Choose another file</button>
+          </div>
+        )}
+
+        {step === "preview" && plan && (
+          <div>
+            <div style={{ fontSize: 13.5, color: "#B9C4D6", lineHeight: 1.6 }}>
+              <b style={{ color: INK }}>{fileName}</b> · {data.export_id}
+              <br />
+              {data.period.start} → {data.period.end} · {data.accounts.map((a) => a.label).join(", ")}
+            </div>
+            {plan.priorBatch && (
+              <p style={{ fontSize: 13, color: "#FFC145" }}>
+                An export with this ID was imported on {plan.priorBatch.importedAt.slice(0, 10)}. Rows already in your record are skipped.
+              </p>
+            )}
+            <div className="nw-grid" style={{ margin: "12px 0" }}>
+              {[
+                ["New rows", plan.counts.new],
+                ["Already imported", plan.counts.unchanged],
+                ["Updated", plan.counts.changed],
+                ["Pending → posted", plan.counts.pendingLink],
+              ].map(([k, v]) => (
+                <div key={k} className="nw-cell">
+                  <div style={{ fontSize: 12, color: INK3 }}>{k}</div>
+                  <div className="mono" style={{ fontSize: 18, color: INK }}>{v}</div>
+                </div>
+              ))}
+            </div>
+            <div className="detail-grid" style={{ fontSize: 13 }}>
+              <span>Posted spending in file</span><span className="mono">{fmtMinor(s.posted_net_expense_minor)} (personal {fmtMinor(s.posted_personal_minor)}, business {fmtMinor(s.posted_business_minor)}{s.posted_unallocated_minor ? `, unallocated ${fmtMinor(s.posted_unallocated_minor)}` : ""})</span>
+              <span>Pending (not counted)</span><span className="mono">{fmtMinor(s.pending_net_expense_minor)}</span>
+              <span>Payments & other non-spending</span><span className="mono">{fmtMinor(s.non_spending_net_minor)}</span>
+              <span>Flagged for review</span><span className="mono">{s.review_count}</span>
+            </div>
+
+            {links.length > 0 && (
+              <div style={{ marginTop: 14 }}>
+                <div style={{ fontSize: 13, color: INK, marginBottom: 6 }}>These look like earlier pending charges that have now posted. Untick any that aren't the same purchase.</div>
+                <div className="review-list">
+                  {links.map((it) => {
+                    const old = rowById.get(it.existingUid);
+                    const off = unlink.has(it.index);
+                    return (
+                      <label key={it.index} className={`review-row${off ? " is-off" : ""}`}>
+                        <input
+                          type="checkbox"
+                          checked={!off}
+                          onChange={() => setUnlink((u) => {
+                            const n = new Set(u);
+                            if (n.has(it.index)) n.delete(it.index);
+                            else n.add(it.index);
+                            return n;
+                          })}
+                        />
+                        <span style={{ fontSize: 13 }}>
+                          {old.merchant} {fmtMinor(old.amount_minor)} on {old.transaction_date} (pending)
+                          <br />→ {it.incoming.merchant} {fmtMinor(it.incoming.amount_minor)} on {it.incoming.transaction_date} (posted)
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
               </div>
-              {map.mode === "single" ? (
-                <>
-                  {colSelect("amount", "Amount column")}
-                  <div>
-                    <label className="field-label" htmlFor="map-sign">Purchases show as</label>
-                    <select id="map-sign" className="field-input" value={map.sign} onChange={(e) => setM({ sign: e.target.value })}>
-                      <option value="negative">Negative numbers (−45.00)</option>
-                      <option value="positive">Positive numbers (45.00)</option>
-                    </select>
+            )}
+
+            {changed.length > 0 && (
+              <details style={{ marginTop: 12, fontSize: 13, color: "#B9C4D6" }}>
+                <summary style={{ cursor: "pointer" }}>{changed.length} existing row{changed.length === 1 ? "" : "s"} will be updated{plan.counts.conflicts ? ` (${plan.counts.conflicts} keep your category)` : ""}</summary>
+                {changed.slice(0, 40).map((it) => (
+                  <div key={it.index} style={{ margin: "6px 0" }}>
+                    {it.incoming.merchant} {it.incoming.transaction_date}:{" "}
+                    {it.changes.map((c) => `${c.field} ${c.field === "amount_minor" ? fmtMinor(c.from) : c.from} → ${c.field === "amount_minor" ? fmtMinor(c.to) : c.to}`).join("; ") || "review flag"}
+                    {it.conflict && " · your category kept; suggestion saved"}
                   </div>
-                </>
+                ))}
+              </details>
+            )}
+            {refused.length > 0 && (
+              <p style={{ fontSize: 13, color: "#FFC145" }}>
+                {refused.length} row{refused.length === 1 ? " is" : "s are"} already posted here but pending in this file — kept as posted.
+              </p>
+            )}
+            {data.reconciliation.coverage_notes.length > 0 && (
+              <details style={{ marginTop: 12, fontSize: 13, color: "#B9C4D6" }}>
+                <summary style={{ cursor: "pointer" }}>Coverage notes from the export</summary>
+                <ul style={{ margin: "6px 0", paddingLeft: 18 }}>
+                  {data.reconciliation.coverage_notes.map((n, i) => <li key={i}>{n}</li>)}
+                  {data.sources.map((src) => <li key={src.id}>{src.label}: {src.first_date || "?"} → {src.last_date || "?"}. {src.coverage_notes}</li>)}
+                </ul>
+              </details>
+            )}
+            <div style={{ display: "flex", gap: 8, marginTop: 16, flexWrap: "wrap" }}>
+              {nothing ? (
+                <button type="button" className="text-btn primary" onClick={onClose}>Nothing new — close</button>
               ) : (
-                <>
-                  {colSelect("debit", "Money out column", true)}
-                  {colSelect("credit", "Money in column", true)}
-                </>
+                <button type="button" className="text-btn primary" onClick={commit}>
+                  Import {plan.counts.new + unlink.size} new{plan.counts.changed + plan.counts.pendingLink - unlink.size > 0 ? ` · update ${plan.counts.changed + plan.counts.pendingLink - unlink.size}` : ""}
+                </button>
               )}
-              <div>
-                <label className="field-label" htmlFor="map-df">Date style</label>
-                <select id="map-df" className="field-input" value={map.dateFormat} onChange={(e) => setM({ dateFormat: e.target.value })}>
-                  {Object.entries(DATE_FORMATS).map(([k, v]) => (
-                    <option key={k} value={k}>{v}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div style={{ fontSize: 13, color: "#9AA6BA", margin: "14px 0 6px" }}>Preview ({preview.length} usable rows)</div>
-            <div className="preview">
-              {preview.slice(0, 6).map((r) => (
-                <div key={r.row} className="preview-row">
-                  <span className="mono">{r.date}</span>
-                  <span className="preview-desc">{r.description || "—"}</span>
-                  <span className="mono" style={{ color: r.amount < 0 ? GREEN : "#E7ECF2" }}>
-                    {r.amount < 0 ? `+${fmtCents(-r.amount)} in` : fmtCents(r.amount)}
-                  </span>
-                </div>
-              ))}
-              {preview.length === 0 && <div style={{ color: RED, fontSize: 13.5, padding: 8 }}>No rows could be read with these settings — try different columns.</div>}
-            </div>
-            <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
-              <button type="button" className="text-btn" onClick={() => setStep("file")}>Back</button>
-              <button type="button" className="text-btn primary" disabled={!mapReady || preview.length === 0} onClick={toReview} style={{ marginLeft: "auto" }}>
-                Next: review {preview.length} rows
-              </button>
-            </div>
-          </div>
-        )}
-
-        {step === "review" && (
-          <div>
-            <p style={{ fontSize: 13.5, color: "#9AA6BA", marginTop: 0, lineHeight: 1.5 }}>
-              Untick anything you don't want. Pick a category for a row and other purchases from the same place follow —
-              the app remembers it for next time. Money coming in and possible duplicates start unticked.
-            </p>
-            <div className="review-list">
-              {review.map((r) => (
-                <div key={r.key} className={`review-row${r.include ? "" : " is-off"}`}>
-                  <input
-                    type="checkbox"
-                    checked={r.include}
-                    onChange={(e) => setReview((rs) => rs.map((x) => (x.key === r.key ? { ...x, include: e.target.checked } : x)))}
-                    aria-label={`Include ${r.description} ${fmtCents(r.amount)}`}
-                  />
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                      <span className="preview-desc" style={{ fontSize: 13.5 }}>{r.description || "—"}</span>
-                      <span className="mono" style={{ flexShrink: 0, color: r.moneyIn ? GREEN : "#E7ECF2" }}>
-                        {r.moneyIn ? `+${fmtCents(-r.amount)}` : fmtCents(r.amount)}
-                      </span>
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
-                      <span className="mono" style={{ fontSize: 12.5, color: "#8E9AAD" }}>{shortDate(r.date)}</span>
-                      {r.dup && <span className="badge warn">Already added?</span>}
-                      {r.moneyIn && <span className="badge in">Money in{r.include ? " — counts as refund" : ""}</span>}
-                      {r.via === "rule" && <span className="badge">Remembered</span>}
-                      {r.via === "guess" && <span className="badge">Guessed</span>}
-                      <CategorySelect value={r.categoryId} categories={categories} onChange={(v) => setRowCategory(r.key, v)} label="Category" className="field-input review-select" />
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-            <div style={{ display: "flex", gap: 8, marginTop: 14, alignItems: "center", flexWrap: "wrap" }}>
-              <button type="button" className="text-btn" onClick={() => setStep("map")}>Back</button>
-              <span style={{ fontSize: 13, color: "#9AA6BA", marginLeft: "auto" }}>
-                {chosen.length} selected · {fmtCents(chosen.reduce((s, r) => s + r.amount, 0))}
-              </span>
-              <button type="button" className="text-btn primary" disabled={chosen.length === 0} onClick={finish}>
-                Import {chosen.length}
-              </button>
+              <button type="button" className="text-btn" onClick={onClose}>Cancel</button>
             </div>
           </div>
         )}
@@ -3507,39 +3724,332 @@ function ImportWizard({ categories, transactions, rules, onImport, onClose }) {
   );
 }
 
-function SpendingPage({ transactions, setTransactions, rules, setRules, categories, share, saveStatus }) {
-  const [monthKey, setMonthKey] = useState(currentMonthKey());
-  const [filterCat, setFilterCat] = useState(null);
+// ---- Spending over time: running total for a month/period, vs a comparison period ----
+const OT_MAIN = "#338ced";
+const OT_COMPARE = "#e76624";
+const OT_LENGTHS = [[1, "1 mo"], [3, "3 mo"], [6, "6 mo"], [12, "12 mo"]];
+
+const periodName = (end, len) => (len === 1 ? monthLabel(end) : `${shortMonth(Ledger.addMonths(end, -(len - 1)))} – ${shortMonth(end)}`);
+const niceDate = (iso) => new Date(`${iso}T12:00:00`).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+
+// One period's running total, plus the index range we actually have data for
+// (days before the first import or after the last one aren't drawn).
+function buildPeriod(rows, end, len, cov, today) {
+  const b = Ledger.periodBounds(end, len);
+  const s = Ledger.dailySeries(rows, b.start, b.end);
+  const first = cov ? (cov.start > b.start ? cov.start : b.start) : null;
+  let last = cov ? (cov.end < b.end ? cov.end : b.end) : null;
+  if (last && today < last) last = today;
+  const vs = first ? s.dates.indexOf(first) : -1;
+  const ve = last ? s.dates.indexOf(last) : -1;
+  return { ...s, end, len, start: b.start, vs, ve, ok: vs >= 0 && ve >= vs };
+}
+
+function SpendOverTime({ rows, ledger, monthKey, dataMonths }) {
+  const [len, setLen] = useState(1);
+  const [end, setEnd] = useState(monthKey);
+  const [mode, setMode] = useState("prev"); // prev | year | custom | none
+  const [customEnd, setCustomEnd] = useState(null);
+  const [hoverI, setHoverI] = useState(null);
+  const [ref, width] = useElementWidth();
+  useEffect(() => setEnd(monthKey), [monthKey]);
+
+  const today = todayISO();
+  const cov = useMemo(() => Ledger.coverage(ledger), [ledger]);
+  const main = useMemo(() => buildPeriod(rows, end, len, cov, today), [rows, end, len, cov, today]);
+  const cmpEnd = mode === "prev" ? Ledger.addMonths(end, -len) : mode === "year" ? Ledger.addMonths(end, -12) : mode === "custom" ? customEnd || Ledger.addMonths(end, -len) : null;
+  const cmp = useMemo(() => (cmpEnd ? buildPeriod(rows, cmpEnd, len, cov, today) : null), [rows, cmpEnd, len, cov, today]);
+  const monthOpts = dataMonths.slice().reverse();
+
+  const W = Math.max(300, width);
+  const H = 280;
+  const PADL = 54, PADR = W < 520 ? 12 : 120, PADT = 14, PADB = 30;
+  const N = Math.max(main.dates.length, cmp ? cmp.dates.length : 0);
+  const x = d3.scaleLinear().domain([0, Math.max(1, N - 1)]).range([PADL, W - PADR]);
+  const visMax = (p) => (p && p.ok ? Math.max(0, ...p.cumulative.slice(p.vs, p.ve + 1)) : 0);
+  const y = d3.scaleLinear().domain([0, Math.max(100, visMax(main), visMax(cmp)) * 1.06]).nice(4).range([H - PADB, PADT]);
+  const pathFor = (p) => {
+    if (!p || !p.ok) return null;
+    let d = "";
+    for (let i = p.vs; i <= p.ve; i++) d += `${i === p.vs ? "M" : "L"}${x(i).toFixed(1)},${y(p.cumulative[i]).toFixed(1)}`;
+    return d;
+  };
+
+  // X ticks: days of the month for 1-month views; month starts for longer periods.
+  const ticks = [];
+  if (len === 1) {
+    for (const d of [1, 8, 15, 22, 29]) if (d - 1 < N) ticks.push({ i: d - 1, label: String(d) });
+  } else {
+    const step = len >= 12 ? (W < 520 ? 3 : 2) : len >= 6 && W < 520 ? 2 : 1;
+    let monthIndex = 0;
+    main.dates.forEach((iso, i) => {
+      if (!iso.endsWith("-01")) return;
+      if (monthIndex % step === 0) ticks.push({ i, label: shortMonth(iso.slice(0, 7)) });
+      monthIndex++;
+    });
+  }
+
+  // Comparing at the same point: the compare total on the same day of the period as main's last day.
+  const at = main.ok ? main.ve : -1;
+  const mainNow = main.ok ? main.cumulative[at] : 0;
+  const cmpSame = cmp && cmp.ok && at >= cmp.vs ? cmp.cumulative[Math.min(at, cmp.ve)] : null;
+  const cmpFull = cmp && cmp.ok ? cmp.cumulative[cmp.ve] : null;
+  const diff = cmpSame !== null ? mainNow - cmpSame : null;
+  const mainComplete = main.ok && main.ve === main.dates.length - 1 && main.vs === 0;
+
+  // End-of-line labels, nudged apart if they'd overlap.
+  const endLabels = [];
+  if (PADR > 60) {
+    if (main.ok) endLabels.push({ key: "m", x: x(main.ve), y: y(main.cumulative[main.ve]), color: OT_MAIN, text: fmtMinor0(main.cumulative[main.ve]), sub: periodName(main.end, len) });
+    if (cmp && cmp.ok) endLabels.push({ key: "c", x: x(cmp.ve), y: y(cmp.cumulative[cmp.ve]), color: OT_COMPARE, text: fmtMinor0(cmp.cumulative[cmp.ve]), sub: periodName(cmp.end, len) });
+    if (endLabels.length === 2 && Math.abs(endLabels[0].y - endLabels[1].y) < 30) {
+      const [hi, lo] = endLabels[0].y <= endLabels[1].y ? [endLabels[0], endLabels[1]] : [endLabels[1], endLabels[0]];
+      const mid = (hi.y + lo.y) / 2;
+      hi.y = mid - 15;
+      lo.y = mid + 15;
+    }
+  }
+
+  const onMove = (e) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const mx = ((e.clientX - rect.left) / rect.width) * W;
+    setHoverI(Math.max(0, Math.min(N - 1, Math.round(x.invert(mx)))));
+  };
+  const hv = (p) => (p && p.ok && hoverI !== null && hoverI >= p.vs && hoverI <= Math.min(p.ve, p.dates.length - 1) ? p.cumulative[hoverI] : null);
+  const hMain = hv(main);
+  const hCmp = hv(cmp);
+  const tipLeft = hoverI !== null ? Math.min(Math.max(0, x(hoverI) + 12), W - 232) : 0;
+
+  return (
+    <div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: 8 }}>
+        <div className="seg" role="group" aria-label="Period length">
+          {OT_LENGTHS.map(([v, lbl]) => (
+            <button key={v} type="button" aria-pressed={len === v} onClick={() => setLen(v)}>{lbl}</button>
+          ))}
+        </div>
+        <label style={{ fontSize: 13, color: INK2, display: "flex", alignItems: "center", gap: 6 }}>
+          <span className="swatch" style={{ background: OT_MAIN }} />
+          {len === 1 ? "Month" : "Ending"}
+          <select className="field-input" style={{ width: "auto" }} value={end} onChange={(e) => setEnd(e.target.value)}>
+            {!monthOpts.includes(end) && <option value={end}>{monthLabel(end)}</option>}
+            {monthOpts.map((m) => <option key={m} value={m}>{monthLabel(m)}</option>)}
+          </select>
+        </label>
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: 10 }}>
+        <label style={{ fontSize: 13, color: INK2, display: "flex", alignItems: "center", gap: 6 }}>
+          <span className="swatch" style={{ background: OT_COMPARE, opacity: 0.6 }} />
+          Compare with
+          <select className="field-input" style={{ width: "auto" }} value={mode} onChange={(e) => setMode(e.target.value)}>
+            <option value="prev">Previous {len === 1 ? "month" : `${len} months`}</option>
+            <option value="year">Same {len === 1 ? "month" : "period"} last year</option>
+            <option value="custom">Choose {len === 1 ? "a month" : "a period"}…</option>
+            <option value="none">No comparison</option>
+          </select>
+        </label>
+        {mode === "custom" && (
+          <select className="field-input" style={{ width: "auto" }} value={customEnd || cmpEnd} onChange={(e) => setCustomEnd(e.target.value)} aria-label={len === 1 ? "Comparison month" : "Comparison period ending"}>
+            {!monthOpts.includes(customEnd || cmpEnd) && <option value={customEnd || cmpEnd}>{periodName(customEnd || cmpEnd, len)}</option>}
+            {monthOpts.map((m) => <option key={m} value={m}>{periodName(m, len)}</option>)}
+          </select>
+        )}
+      </div>
+
+      <div style={{ fontSize: 14, color: INK, marginBottom: 6, lineHeight: 1.5 }}>
+        {main.ok ? (
+          <>
+            <b>{periodName(main.end, len)}</b>: <span className="mono">{fmtMinor0(mainNow)}</span>
+            {!mainComplete && (
+              <span style={{ color: "#FFC145" }}>
+                {" "}(imports cover {main.vs > 0 ? `from ${niceDate(main.dates[main.vs])}` : ""}
+                {main.vs > 0 && main.ve < main.dates.length - 1 ? " " : ""}
+                {main.ve < main.dates.length - 1 ? `to ${niceDate(main.dates[main.ve])}` : ""})
+              </span>
+            )}
+            {cmp && cmp.ok && cmpSame !== null && (
+              <>
+                {" · "}
+                <span style={{ color: INK2 }}>{periodName(cmp.end, len)}</span> at the same point <span className="mono">{fmtMinor0(cmpSame)}</span>
+                <span className="mono" style={{ color: "#B9C4D6" }}>
+                  {" "}({diff >= 0 ? "▲ +" : "▼ −"}{fmtMinor0(Math.abs(diff))}{cmpSame > 0 ? `, ${diff >= 0 ? "+" : "−"}${Math.round((Math.abs(diff) / cmpSame) * 100)}%` : ""})
+                </span>
+                {cmpFull !== cmpSame && <span style={{ color: INK3 }}>, {fmtMinor0(cmpFull)} by the end</span>}
+              </>
+            )}
+            {cmp && !cmp.ok && <span style={{ color: INK3 }}> · no imported data for {periodName(cmp.end, len)}</span>}
+          </>
+        ) : (
+          <span style={{ color: INK3 }}>No imported data covers {periodName(end, len)}.</span>
+        )}
+      </div>
+
+      <div ref={ref} style={{ position: "relative", width: "100%" }}>
+        <svg viewBox={`0 0 ${W} ${H}`} width={W} height={H} style={{ display: "block", maxWidth: "100%", touchAction: "pan-y" }} role="img" aria-label={`Running total of spending, ${periodName(end, len)}${cmp ? ` compared with ${periodName(cmp.end, len)}` : ""}`}>
+          {y.ticks(4).map((v) => (
+            <g key={v}>
+              <line x1={PADL} x2={W - PADR} y1={y(v)} y2={y(v)} stroke="rgba(51,214,255,0.10)" />
+              <text x={PADL - 8} y={y(v) + 4} textAnchor="end" fontSize={11.5} fill={INK3} fontFamily="'JetBrains Mono', monospace">{fmtAxisDollars(v / 100)}</text>
+            </g>
+          ))}
+          {ticks.map((t) => (
+            <text key={t.i} x={x(t.i)} y={H - PADB + 18} textAnchor="middle" fontSize={11.5} fill={INK3} fontFamily="'JetBrains Mono', monospace">{t.label}</text>
+          ))}
+          <line x1={PADL} x2={W - PADR} y1={y(0)} y2={y(0)} stroke="rgba(51,214,255,0.3)" />
+          {cmp && pathFor(cmp) && <path d={pathFor(cmp)} fill="none" stroke={OT_COMPARE} strokeOpacity={0.55} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />}
+          {pathFor(main) && <path d={pathFor(main)} fill="none" stroke={OT_MAIN} strokeWidth={2.5} strokeLinejoin="round" strokeLinecap="round" />}
+          {cmp && cmp.ok && <circle cx={x(cmp.ve)} cy={y(cmp.cumulative[cmp.ve])} r={4} fill={OT_COMPARE} fillOpacity={0.55} stroke="#05070A" strokeWidth={2} />}
+          {main.ok && <circle cx={x(main.ve)} cy={y(main.cumulative[main.ve])} r={4.5} fill={OT_MAIN} stroke="#05070A" strokeWidth={2} />}
+          {endLabels.map((l) => (
+            <g key={l.key}>
+              <text x={l.x + 10} y={l.y - 1} fontSize={12.5} fill={INK} fontFamily="'JetBrains Mono', monospace">{l.text}</text>
+              <text x={l.x + 10} y={l.y + 13} fontSize={11} fill={INK3}>{l.sub}</text>
+            </g>
+          ))}
+          {hoverI !== null && (
+            <g pointerEvents="none">
+              <line x1={x(hoverI)} x2={x(hoverI)} y1={PADT} y2={H - PADB} stroke={INK2} strokeOpacity={0.5} />
+              {hCmp !== null && <circle cx={x(hoverI)} cy={y(hCmp)} r={4} fill={OT_COMPARE} fillOpacity={0.7} stroke="#05070A" strokeWidth={2} />}
+              {hMain !== null && <circle cx={x(hoverI)} cy={y(hMain)} r={4.5} fill={OT_MAIN} stroke="#05070A" strokeWidth={2} />}
+            </g>
+          )}
+          <rect x={PADL} y={PADT} width={Math.max(0, W - PADR - PADL)} height={H - PADB - PADT} fill="transparent" onPointerMove={onMove} onPointerDown={onMove} onPointerLeave={() => setHoverI(null)} />
+        </svg>
+        {hoverI !== null && (hMain !== null || hCmp !== null) && (
+          <div className="chart-tip" style={{ left: tipLeft, top: PADT, width: 220 }}>
+            <div style={{ color: INK3, marginBottom: 4 }}>Day {hoverI + 1} of the {len === 1 ? "month" : "period"}</div>
+            <div className="tip-row">
+              <span><span className="swatch" style={{ background: OT_MAIN }} />{main.dates[hoverI] ? niceDate(main.dates[hoverI]) : "—"}</span>
+              <span className="mono">{hMain !== null ? fmtMinor0(hMain) : "no data"}</span>
+            </div>
+            {cmp && (
+              <div className="tip-row">
+                <span><span className="swatch" style={{ background: OT_COMPARE, opacity: 0.6 }} />{cmp.dates[hoverI] ? niceDate(cmp.dates[hoverI]) : "—"}</span>
+                <span className="mono">{hCmp !== null ? fmtMinor0(hCmp) : "no data"}</span>
+              </div>
+            )}
+            {hMain !== null && hCmp !== null && (
+              <div className="tip-row" style={{ borderTop: "1px solid rgba(51,214,255,0.2)", marginTop: 4, paddingTop: 4 }}>
+                <span>Difference</span>
+                <span className="mono">{hMain - hCmp >= 0 ? "+" : "−"}{fmtMinor0(Math.abs(hMain - hCmp))}</span>
+              </div>
+            )}
+            {main.dates[hoverI] && (main.daily[hoverI] || 0) !== 0 && hMain !== null && (
+              <div style={{ color: INK3, fontSize: 12, marginTop: 4 }}>Spent that day: {fmtMinor0(main.daily[hoverI])}</div>
+            )}
+          </div>
+        )}
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 16px", marginTop: 8, fontSize: 12.5, color: INK2 }}>
+        <span><span className="swatch" style={{ background: OT_MAIN }} />{periodName(end, len)}</span>
+        {cmp && <span><span className="swatch" style={{ background: OT_COMPARE, opacity: 0.6 }} />{periodName(cmp.end, len)} (comparison)</span>}
+        <span style={{ color: INK3 }}>Running total of posted spending; lines stop where your imports stop.</span>
+      </div>
+    </div>
+  );
+}
+
+function SpendingIntro({ onImport }) {
+  return (
+    <div className="panel fade-up" style={{ marginBottom: 18 }}>
+      <CornerBrackets />
+      <div className="panel-title">Build your spending record</div>
+      <ol style={{ margin: "0 0 14px", paddingLeft: 20, fontSize: 14, lineHeight: 1.7, color: "#B9C4D6" }}>
+        <li>Give your statements to your import chat (it uses the files in <span className="mono">import-spec/</span>).</li>
+        <li>Download the <span className="mono">.json</span> export it produces. Keep it out of this project folder, or in <span className="mono">private/</span>.</li>
+        <li>Import it here. Every month, repeat — overlaps and re-imports are handled automatically.</li>
+      </ol>
+      <button type="button" className="text-btn primary" onClick={onImport}>⬆ Import JSON</button>
+      <p style={{ margin: "12px 0 0", fontSize: 12.5, color: INK3 }}>Imported data stays in this browser only. It is never uploaded or sent anywhere.</p>
+    </div>
+  );
+}
+
+function SpendingPage({ ledger, setLedger, categories, categoryMap, setMapping, budgetTx, share, saveStatus }) {
+  const today = todayISO();
+  const spendMonths = useMemo(
+    () => [...new Set(ledger.rows.filter((r) => Ledger.isSpend(r.transaction_type)).map((r) => r.transaction_date.slice(0, 7)))].sort(),
+    [ledger]
+  );
+  // Open on the newest month with posted spending (a month with only pending charges would read $0).
+  const latestPosted = useMemo(() => {
+    let m = null;
+    for (const r of ledger.rows) if (Ledger.isSpend(r.transaction_type) && r.status === "posted" && (!m || r.transaction_date > m)) m = r.transaction_date;
+    return m ? m.slice(0, 7) : null;
+  }, [ledger]);
+  const latest = latestPosted || spendMonths[spendMonths.length - 1] || currentMonthKey();
+  const [monthKey, setMonthKey] = useState(latest);
+  const [range, setRange] = useState(6);
+  const [expenseType, setExpenseType] = useState("all");
+  const [account, setAccount] = useState("all");
+  const [filter, setFilterState] = useState({ cat: null, budgetCat: null, search: "", reviewOnly: false, showAll: false });
+  const setFilter = (patch) => setFilterState((f) => ({ ...f, ...patch }));
   const [importing, setImporting] = useState(false);
   const [toast, setToast] = useState(null);
-  const stats = useMemo(() => monthStats(transactions, categories, monthKey, share), [transactions, categories, monthKey, share]);
-  const isCurrent = monthKey === currentMonthKey();
-  const daysLeft = isCurrent ? daysInMonth(monthKey) - new Date().getDate() + 1 : 0; // including today
+  const listRef = useRef(null);
 
-  const addTx = (tx) => {
-    setTransactions((ts) => [...ts, tx]);
-    setMonthKey(tx.date.slice(0, 7));
+  const partial = useMemo(() => Ledger.partialMonths(ledger, today), [ledger, today]);
+  const accountIds = Object.keys(ledger.accounts);
+  const posted = useMemo(
+    () => Ledger.spendRows(ledger, { status: "posted", accounts: account === "all" ? null : new Set([account]), expenseType }),
+    [ledger, account, expenseType]
+  );
+  const pendingRows = useMemo(
+    () => Ledger.spendRows(ledger, { status: "pending", accounts: account === "all" ? null : new Set([account]), expenseType }),
+    [ledger, account, expenseType]
+  );
+  const byMonth = useMemo(() => Ledger.monthBreakdown(posted), [posted]);
+  const pendingByMonth = useMemo(() => Ledger.monthBreakdown(pendingRows), [pendingRows]);
+  const first = spendMonths[0] || monthKey;
+  // Chart range ends at the selected month and never starts before the first imported month.
+  const months = useMemo(() => {
+    const start = range === 0 ? first : shiftMonth(monthKey, -(range - 1));
+    const from = start < first ? first : start;
+    return monthList(from <= monthKey ? from : monthKey, monthKey);
+  }, [range, first, monthKey]);
+  const rangeRows = useMemo(() => posted.filter((r) => months.includes(r.transaction_date.slice(0, 7))), [posted, months]);
+  const reviewCount = useMemo(() => ledger.rows.filter((r) => Ledger.isSpend(r.transaction_type) && (Ledger.effective(r).review_required || r.proposed)).length, [ledger]);
+
+  const cur = byMonth[monthKey] || EMPTY_MONTH;
+  const prevKey = shiftMonth(monthKey, -1);
+  const prev = byMonth[prevKey] || null;
+  const prior3 = [1, 2, 3].map((i) => shiftMonth(monthKey, -i));
+  const avg3 = fullMonthAverage(prior3, byMonth, partial);
+  const avgByCat = useMemo(() => {
+    const full = prior3.filter((m) => !partial.has(m) && byMonth[m]);
+    if (!full.length) return null;
+    const o = {};
+    for (const m of full) for (const [c, v] of Object.entries(byMonth[m].byCategory)) o[c] = (o[c] || 0) + v / full.length;
+    return o;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [byMonth, partial, monthKey]);
+  const pendingNow = pendingByMonth[monthKey] ? pendingByMonth[monthKey].total : 0;
+  const budgetStats = useMemo(() => monthStats(budgetTx, categories, monthKey, share), [budgetTx, categories, monthKey, share]);
+
+  const updateRow = (uid, fn) => setLedger((l) => ({ ...l, rows: l.rows.map((r) => (r.uid === uid ? fn(r) : r)) }));
+  const setOverride = (uid, patch) => updateRow(uid, (r) => ({ ...r, override: { ...(r.override || {}), ...patch, at: new Date().toISOString() } }));
+  const clearOverride = (uid) => updateRow(uid, (r) => ({ ...r, override: null }));
+  const acceptProposed = (uid) => updateRow(uid, (r) => ({ ...r, override: { ...(r.override || {}), category_id: r.proposed.category_id, reviewed: true, at: new Date().toISOString() }, proposed: null }));
+  const dismissProposed = (uid) => updateRow(uid, (r) => ({ ...r, proposed: null }));
+
+  const showInList = (patch) => {
+    setFilter({ cat: null, budgetCat: null, search: "", reviewOnly: false, ...patch });
+    setTimeout(() => listRef.current && listRef.current.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
   };
-  const updateTx = (id, patch) => setTransactions((ts) => ts.map((t) => (t.id === id ? { ...t, ...patch } : t)));
-  const deleteTx = (id) => {
-    const idx = transactions.findIndex((t) => t.id === id);
-    const tx = transactions[idx];
-    setTransactions((ts) => ts.filter((t) => t.id !== id));
-    setToast({ text: `Deleted ${fmtCents(tx.amount)}${tx.description ? ` (${tx.description})` : ""}.`, undo: () => setTransactions((ts) => [...ts.slice(0, idx), tx, ...ts.slice(idx)]) });
-  };
-  const onImport = (txs, learned, skipped) => {
-    setTransactions((ts) => [...ts, ...txs]);
-    if (learned.length) setRules((rs) => learnRules(rs, learned));
+
+  const onApply = (res, data) => {
+    const before = ledger;
+    setLedger(res.ledger);
     setImporting(false);
-    const ids = new Set(txs.map((t) => t.id));
-    const months = [...new Set(txs.map((t) => t.date.slice(0, 7)))].sort();
-    if (months.length) setMonthKey(months[months.length - 1]);
-    const extra = [skipped.skippedDup && `${skipped.skippedDup} possible duplicates`, skipped.skippedIn && `${skipped.skippedIn} money-in rows`].filter(Boolean).join(" and ");
-    setToast({
-      text: `Imported ${txs.length} purchase${txs.length === 1 ? "" : "s"}${extra ? `; skipped ${extra}` : ""}.`,
-      undo: () => setTransactions((ts) => ts.filter((t) => !ids.has(t.id))),
-    });
+    const ms = data.transactions.filter((t) => Ledger.isSpend(t.transaction_type) && t.status === "posted").map((t) => t.transaction_date.slice(0, 7)).sort();
+    if (ms.length) setMonthKey(ms[ms.length - 1]);
+    const c = res.counts;
+    const parts = [`${c.new} new`, c.changed && `${c.changed} updated`, c.linked && `${c.linked} pending→posted`, c.unchanged && `${c.unchanged} already had`].filter(Boolean);
+    setToast({ text: `Imported: ${parts.join(", ")}.`, undo: () => setLedger(before) });
   };
+
+  const hasData = ledger.rows.length > 0;
+  const isPartial = partial.has(monthKey);
 
   return (
     <div className="page-fade" style={{ maxWidth: 1120, margin: "0 auto", position: "relative" }}>
@@ -3547,45 +4057,148 @@ function SpendingPage({ transactions, setTransactions, rules, setRules, categori
         eyebrow="Spending"
         saveStatus={saveStatus}
         title={
-          <>
-            You've spent <span style={{ color: ACCENT }}>{fmt(stats.total)}</span>{isCurrent ? " this month" : ` in ${monthLabel(monthKey)}`}
-          </>
+          hasData ? (
+            <>
+              <span style={{ color: ACCENT }}>{fmt(cur.total / 100)}</span> spent in {monthLabel(monthKey)}
+            </>
+          ) : (
+            "Your spending record"
+          )
         }
         subtitle={
-          stats.plannedMonthly > 0
-            ? `Shared bills count at your share. ${fmt(stats.spentMonthly)} of the ${fmt(stats.plannedMonthly)} you planned for monthly categories — ${
-                stats.leftMonthly >= 0 ? `${fmt(stats.leftMonthly)} left` : `${fmt(-stats.leftMonthly)} over`
-              }${isCurrent ? `, ${daysLeft} day${daysLeft === 1 ? "" : "s"} left including today` : ""}.`
-            : "Set up categories on the Budget tab to compare spending with a plan."
+          hasData
+            ? `Posted purchases minus refunds${expenseType !== "all" ? ` (${expenseType} only)` : ""}: personal ${fmtMinor0(cur.personal)}, business ${fmtMinor0(cur.business)}${cur.unallocated ? `, unallocated ${fmtMinor0(cur.unallocated)}` : ""}. Card payments aren't spending and pending charges aren't counted until they post.`
+            : "Import the monthly JSON export from your import chat to see every month, category and merchant."
         }
       />
 
-      <QuickAddForm categories={categories} share={share} onAdd={addTx} />
+      {!hasData && <SpendingIntro onImport={() => setImporting(true)} />}
 
-      <div className="month-bar fade-up">
-        <button type="button" className="icon-btn" onClick={() => setMonthKey((k) => shiftMonth(k, -1))} aria-label="Previous month">‹</button>
-        <span style={{ fontSize: 16, fontWeight: 600, minWidth: 150, textAlign: "center" }}>{monthLabel(monthKey)}</span>
-        <button type="button" className="icon-btn" onClick={() => setMonthKey((k) => shiftMonth(k, 1))} aria-label="Next month">›</button>
-        {!isCurrent && <button type="button" className="link-btn" style={{ padding: 0 }} onClick={() => setMonthKey(currentMonthKey())}>This month</button>}
-        <button type="button" className="text-btn" onClick={() => setImporting(true)} style={{ marginLeft: "auto" }}>⬆ Import bank CSV</button>
-      </div>
+      {hasData && (
+        <>
+          <div className="month-bar fade-up">
+            <button type="button" className="icon-btn" onClick={() => setMonthKey((k) => shiftMonth(k, -1))} aria-label="Previous month">‹</button>
+            <span style={{ fontSize: 16, fontWeight: 600, minWidth: 150, textAlign: "center" }}>{monthLabel(monthKey)}</span>
+            <button type="button" className="icon-btn" onClick={() => setMonthKey((k) => shiftMonth(k, 1))} aria-label="Next month">›</button>
+            {monthKey !== latest && <button type="button" className="link-btn" style={{ padding: 0 }} onClick={() => setMonthKey(latest)}>Latest</button>}
+            <PartialBadge show={isPartial} />
+            <button type="button" className="text-btn primary" onClick={() => setImporting(true)} style={{ marginLeft: "auto" }}>⬆ Import JSON</button>
+          </div>
 
-      <MonthProgress stats={stats} monthKey={monthKey} onPick={setFilterCat} activeId={filterCat} />
+          <div className="spend-filters fade-up">
+            <div className="seg" role="group" aria-label="Chart range">
+              {[[3, "3 mo"], [6, "6 mo"], [12, "12 mo"], [0, "All"]].map(([v, lbl]) => (
+                <button key={v} type="button" aria-pressed={range === v} onClick={() => setRange(v)}>{lbl}</button>
+              ))}
+            </div>
+            <div className="seg" role="group" aria-label="Personal or business">
+              {[["all", "All"], ["personal", "Personal"], ["business", "Business"]].map(([v, lbl]) => (
+                <button key={v} type="button" aria-pressed={expenseType === v} onClick={() => setExpenseType(v)}>{lbl}</button>
+              ))}
+            </div>
+            {accountIds.length > 1 && (
+              <select className="field-input" style={{ width: "auto" }} value={account} onChange={(e) => setAccount(e.target.value)} aria-label="Account">
+                <option value="all">All accounts</option>
+                {accountIds.map((id) => <option key={id} value={id}>{ledger.accounts[id].label || id}</option>)}
+              </select>
+            )}
+          </div>
 
-      <TransactionList
-        transactions={transactions}
-        categories={categories}
-        share={share}
-        monthKey={monthKey}
-        filterCat={filterCat}
-        setFilterCat={setFilterCat}
-        updateTx={updateTx}
-        deleteTx={deleteTx}
-      />
+          <div className="stat-row fade-up">
+            <Stat label="Posted this month" value={fmtMinor0(cur.total)} sub={`${cur.count} purchase${cur.count === 1 ? "" : "s"}${isPartial ? " · partial" : ""}`} subColor={isPartial ? "#FFC145" : undefined} />
+            <Stat label="vs last month" value={prev ? `${cur.total >= prev.total ? "+" : "−"}${fmtMinor0(Math.abs(cur.total - prev.total))}` : "—"} sub={prev ? `${monthLabel(prevKey)}: ${fmtMinor0(prev.total)}${partial.has(prevKey) ? " (partial)" : ""}` : "no data"} />
+            <Stat label="vs 3-month avg" value={avg3 !== null ? `${cur.total >= avg3 ? "+" : "−"}${fmtMinor0(Math.abs(cur.total - avg3))}` : "—"} sub={avg3 !== null ? `avg ${fmtMinor0(avg3)} (full months)` : "needs a full prior month"} />
+            <Stat label="Pending" value={fmtMinor0(pendingNow)} sub="not counted yet" />
+            <Stat label="Needs review" value={String(reviewCount)} sub={reviewCount ? "see below" : "all clear"} subColor={reviewCount ? "#FFC145" : undefined} />
+          </div>
 
-      {importing && (
-        <ImportWizard categories={categories} transactions={transactions} rules={rules} onImport={onImport} onClose={() => setImporting(false)} />
+          <div className="panel fade-up" style={{ marginBottom: 18 }}>
+            <CornerBrackets />
+            <div className="panel-title">Monthly spending</div>
+            <div style={{ fontSize: 12.5, color: INK3, marginBottom: 8 }}>Tap a month to select it. The dashed line averages complete months only.</div>
+            <SpendTrendChart months={months} byMonth={byMonth} pendingByMonth={pendingByMonth} partial={partial} selected={monthKey} onSelect={setMonthKey} />
+          </div>
+
+          <div className="panel fade-up" style={{ marginBottom: 18 }}>
+            <CornerBrackets />
+            <div className="panel-title">Spending over time</div>
+            <SpendOverTime rows={posted} ledger={ledger} monthKey={monthKey} dataMonths={spendMonths} />
+          </div>
+
+          <div className="spend-grid">
+            <div className="panel fade-up">
+              <CornerBrackets />
+              <div className="panel-title">Where it went in {monthLabel(monthKey)}</div>
+              <CategoryBreakdown monthKey={monthKey} cur={cur} prev={prev} avgByCat={avgByCat} activeCat={filter.cat} onPick={(id) => (id ? showInList({ cat: id }) : setFilter({ cat: null }))} />
+            </div>
+            <div className="panel fade-up">
+              <CornerBrackets />
+              <div className="panel-title">Compare months</div>
+              <MonthCompare dataMonths={spendMonths} byMonth={byMonth} partial={partial} defaultA={spendMonths.includes(prevKey) ? prevKey : spendMonths[0]} defaultB={monthKey} />
+            </div>
+          </div>
+
+          <div className="panel fade-up" style={{ marginBottom: 18 }}>
+            <CornerBrackets />
+            <div className="panel-title">Category trends · {monthLabel(months[0])} – {monthLabel(monthKey)}</div>
+            <div style={{ fontSize: 12.5, color: INK3, marginBottom: 10 }}>Hollow points are partial months. Tap a category to list its purchases.</div>
+            <CategoryTrends months={months} byMonth={byMonth} partial={partial} onPick={(id) => showInList({ cat: id })} />
+          </div>
+
+          <div className="spend-grid">
+            <div className="panel fade-up">
+              <CornerBrackets />
+              <div className="panel-title">Top merchants · chart range</div>
+              <TopMerchants rows={rangeRows} onSearch={(m) => showInList({ search: m })} />
+            </div>
+            <div className="panel fade-up">
+              <CornerBrackets />
+              <div className="panel-title">Needs review ({reviewCount})</div>
+              <ReviewPanel ledger={ledger} setOverride={setOverride} acceptProposed={acceptProposed} dismissProposed={dismissProposed} />
+            </div>
+          </div>
+
+          <MonthProgress stats={budgetStats} monthKey={monthKey} onPick={(id) => (id ? showInList({ budgetCat: id }) : setFilter({ budgetCat: null }))} activeId={filter.budgetCat} />
+          <details className="panel fade-up" style={{ marginBottom: 18 }}>
+            <summary style={{ cursor: "pointer", fontSize: 15, fontWeight: 600, color: INK }}>Link imported categories to your budget</summary>
+            <div style={{ marginTop: 12 }}>
+              <CategoryMapEditor categories={categories} categoryMap={categoryMap} setMapping={setMapping} />
+            </div>
+          </details>
+
+          <div className="panel fade-up" ref={listRef} style={{ marginBottom: 18, scrollMarginTop: 16 }}>
+            <CornerBrackets />
+            <div className="panel-title">Transactions</div>
+            <LedgerTable
+              ledger={ledger}
+              monthKey={monthKey}
+              months={months}
+              filter={filter}
+              setFilter={setFilter}
+              categoryMap={categoryMap}
+              categories={categories}
+              setOverride={setOverride}
+              clearOverride={clearOverride}
+            />
+          </div>
+
+          <details className="panel fade-up" style={{ marginBottom: 18 }}>
+            <summary style={{ cursor: "pointer", fontSize: 15, fontWeight: 600, color: INK }}>Import history ({ledger.batches.length})</summary>
+            <div style={{ marginTop: 10 }}>
+              {[...ledger.batches].reverse().map((b) => (
+                <div key={b.id} style={{ padding: "8px 0", borderBottom: "1px solid rgba(51,214,255,0.08)", fontSize: 13, color: "#B9C4D6" }}>
+                  <span className="mono" style={{ color: INK3 }}>{b.importedAt.slice(0, 10)}</span> · {b.fileName || b.export_id} · {b.period.start} → {b.period.end}
+                  <div style={{ color: INK3, fontSize: 12.5 }}>
+                    {b.counts.new} new · {b.counts.changed} updated · {b.counts.linked} pending→posted · {b.counts.unchanged} already had
+                  </div>
+                </div>
+              ))}
+            </div>
+          </details>
+        </>
       )}
+
+      {importing && <LedgerImportModal ledger={ledger} onApply={onApply} onClose={() => setImporting(false)} />}
       <UndoToast
         toast={toast}
         onUndo={() => {
@@ -3600,10 +4213,9 @@ function SpendingPage({ transactions, setTransactions, rules, setRules, categori
 
 // ---- Home: this month at a glance ----
 
-function OverviewPage({ transactions, setTransactions, categories, share, budget, goTo, saveStatus }) {
+function OverviewPage({ transactions, hasLedger, categories, share, budget, goTo, saveStatus }) {
   const key = currentMonthKey();
   const stats = useMemo(() => monthStats(transactions, categories, key, share), [transactions, categories, key, share]);
-  const [toast, setToast] = useState(null);
   const daysLeft = daysInMonth(key) - new Date().getDate() + 1; // including today
   const perDay = stats.leftMonthly > 0 ? stats.leftMonthly / daysLeft : 0;
   const attention = stats.rows
@@ -3612,11 +4224,6 @@ function OverviewPage({ transactions, setTransactions, categories, share, budget
     .sort((a, b) => (a.status === b.status ? b.spent / (b.planned || 1) - a.spent / (a.planned || 1) : a.status === "over" ? -1 : 1))
     .slice(0, 5);
   const recent = [...transactions].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0)).slice(0, 5);
-
-  const addTx = (tx) => {
-    setTransactions((ts) => [...ts, tx]);
-    setToast({ text: `Added ${fmtCents(tx.amount)}.`, undo: () => setTransactions((ts) => ts.filter((t) => t.id !== tx.id)) });
-  };
 
   return (
     <div className="page-fade" style={{ maxWidth: 1120, margin: "0 auto", position: "relative" }}>
@@ -3655,14 +4262,12 @@ function OverviewPage({ transactions, setTransactions, categories, share, budget
       )}
 
       <div className="overview-grid">
-        <QuickAddForm categories={categories} share={share} onAdd={addTx} compact />
-
         <div className="panel fade-up">
           <CornerBrackets />
           <div className="panel-title">Needs attention</div>
           {attention.length === 0 ? (
             <div style={{ fontSize: 13.5, color: "#9AA6BA" }}>
-              {stats.count === 0 ? "No purchases logged yet this month." : "✓ Every category is on track."}
+              {stats.count === 0 ? "No posted purchases imported for this month yet." : "✓ Every category is on track."}
             </div>
           ) : (
             attention.map((r) => (
@@ -3685,7 +4290,11 @@ function OverviewPage({ transactions, setTransactions, categories, share, budget
         <div className="panel fade-up">
           <CornerBrackets />
           <div className="panel-title">Recent purchases</div>
-          {recent.length === 0 && <div style={{ fontSize: 13.5, color: "#9AA6BA" }}>Nothing yet — add one, or import from your bank on the Spending tab.</div>}
+          {recent.length === 0 && (
+            <div style={{ fontSize: 13.5, color: "#9AA6BA" }}>
+              {hasLedger ? "No posted personal purchases yet." : "Nothing yet — import your monthly JSON export on the Spending tab."}
+            </div>
+          )}
           {recent.map((t) => (
             <div key={t.id} style={{ display: "flex", gap: 10, alignItems: "baseline", padding: "6px 0", borderBottom: "1px solid rgba(51,214,255,0.08)" }}>
               <span className="mono" style={{ fontSize: 12.5, color: "#8E9AAD", width: 52, flexShrink: 0 }}>{shortDate(t.date)}</span>
@@ -3715,30 +4324,7 @@ function OverviewPage({ transactions, setTransactions, categories, share, budget
           </div>
         </div>
       </div>
-
-      <UndoToast toast={toast} onUndo={() => { toast.undo(); setToast(null); }} onClose={() => setToast(null)} />
     </div>
-  );
-}
-
-function RulesPanel({ rules, setRules, categories }) {
-  const valid = rules.filter((r) => categories.some((c) => c.id === r.categoryId));
-  return (
-    <Panel title="Auto-categorise rules">
-      <p style={{ margin: "0 0 10px", fontSize: 13, lineHeight: 1.5, color: "#9AA6BA" }}>
-        Learned when you pick a category during a bank import. Future imports put matching purchases in the same
-        category automatically.
-      </p>
-      {valid.length === 0 && <div style={{ fontSize: 13.5, color: "#8E9AAD" }}>No rules yet.</div>}
-      {valid.map((r) => (
-        <div key={r.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "4px 0", fontSize: 13.5 }}>
-          <span style={{ flex: 1, minWidth: 0 }}>
-            "<span className="mono">{r.match}</span>" → {categoryName(r.categoryId, categories)}
-          </span>
-          <button type="button" className="icon-btn" aria-label={`Delete rule for ${r.match}`} onClick={() => setRules((rs) => rs.filter((x) => x.id !== r.id))}>✕</button>
-        </div>
-      ))}
-    </Panel>
   );
 }
 
@@ -4630,7 +5216,7 @@ function exportHoldingsCSV(holdings, leftover) {
   downloadFile(`holdings_${todayISO()}.csv`, csv, "text/csv");
 }
 
-function SettingsPage({ saveStatus, holdings, leftover, exportBackup, importBackup, resetAll, resetCategories, rules, setRules, categories }) {
+function SettingsPage({ saveStatus, holdings, leftover, exportBackup, importBackup, resetAll, resetCategories, legacyCount, exportLegacy, clearLegacy, ledgerCount, clearLedger }) {
   const [message, setMessage] = useState(null); // { ok: boolean, text: string }
 
   const pickBackupFile = () => {
@@ -4686,7 +5272,46 @@ function SettingsPage({ saveStatus, holdings, leftover, exportBackup, importBack
         )}
       </Panel>
 
-      <RulesPanel rules={rules} setRules={setRules} categories={categories} />
+      <Panel title="Spending data">
+        <p style={{ margin: "0 0 12px", fontSize: 13, lineHeight: 1.5, color: "#9AA6BA" }}>
+          {ledgerCount} imported row{ledgerCount === 1 ? "" : "s"}, stored only in this browser. Imports, exports and backups contain your
+          private financial data: keep them out of the project folder (or in its git-ignored <span className="mono">private/</span> folder) and
+          never commit them.
+        </p>
+        {ledgerCount > 0 && (
+          <button
+            type="button"
+            className="text-btn danger"
+            onClick={() => {
+              if (!window.confirm("Remove every imported spending row from this device? Your budget and savings are kept. Download a backup first if you might want it back.")) return;
+              clearLedger();
+              setMessage({ ok: true, text: "Imported spending removed." });
+            }}
+          >
+            Erase imported spending
+          </button>
+        )}
+        {legacyCount > 0 && (
+          <div style={{ marginTop: 16 }}>
+            <p style={{ margin: "0 0 10px", fontSize: 13, lineHeight: 1.5, color: "#FFC145" }}>
+              {legacyCount} purchase{legacyCount === 1 ? "" : "s"} from the old manual spending log are kept aside. They no longer count anywhere.
+            </p>
+            <button
+              type="button"
+              className="text-btn"
+              onClick={() => {
+                exportLegacy();
+                if (window.confirm("Downloaded. Remove the old spending log from this device now?")) {
+                  clearLegacy();
+                  setMessage({ ok: true, text: "Old spending log downloaded and removed." });
+                }
+              }}
+            >
+              ⬇ Download & remove old spending log
+            </button>
+          </div>
+        )}
+      </Panel>
 
       <Panel title="How the numbers work">
         <HowItWorks />
@@ -4723,6 +5348,13 @@ function HowItWorks() {
         pay</strong> (if you earn 58% of the two incomes, you pay 58%), or <strong style={{ color: "#E7ECF2" }}>shared 50/50</strong>. For shared
         bills you enter — and log — the whole bill; the app works out your part. The starter set splits rent and the car by
         income, groceries 50/50, and everything else is yours. Yearly costs are spread over 12 months.
+      </InfoSection>
+      <InfoSection title="Spending record">
+        Spending comes from the JSON exports your import chat makes from your statements. Each import is checked (every
+        ID is recomputed and the totals must add up to the cent) and previewed before anything is saved; re-importing the
+        same file adds nothing. Totals count posted purchases minus refunds — pending charges, card payments and transfers
+        are never counted as spending. Personal and business stay separate, and only personal spending counts against your
+        budget. Months not fully covered by your imports are marked partial and left out of averages.
       </InfoSection>
       <InfoSection title="Starting amounts & colours">
         Categories start at what a typical person renting in downtown Toronto spends, except rent and the car, which start

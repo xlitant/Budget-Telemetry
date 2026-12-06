@@ -1,0 +1,28 @@
+# ------------------------------------------------------------------
+# PRIVATE FINANCIAL DATA — must never be committed.
+# Put statements, LLM exports, test fixtures and backups in private/.
+# ------------------------------------------------------------------
+private/
+
+# LLM transaction exports and their test assertions
+*export*.json
+expected_results*.json
+
+# Merchant history used by the LLM (reveals spending habits)
+merchant_mappings.json
+
+# App backups (budget-telemetry-backup_YYYY-MM-DD.json) and holdings CSVs
+*backup*.json
+holdings_*.csv
+
+# Raw statements in any format
+*.pdf
+*.csv
+*.xlsx
+*.xls
+*.ofx
+*.qfx
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db

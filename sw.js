@@ -8,6 +8,7 @@ const APP_ASSETS = [
   "./",
   "./index.html",
   "./app.jsx",
+  "./ledger.js",
   "./manifest.json",
   "./icon-192.png",
   "./icon-512.png",
@@ -51,6 +52,9 @@ self.addEventListener("fetch", (e) => {
   if (e.request.method !== "GET") return;
   const url = new URL(e.request.url);
   const sameOrigin = url.origin === self.location.origin;
+
+  // Never cache local test pages or private fixtures (financial data) — pass straight through.
+  if (sameOrigin && /\/(private|tests)\//.test(url.pathname)) return;
 
   if (sameOrigin) {
     // Network-first: fresh code when online, cached copy when offline.

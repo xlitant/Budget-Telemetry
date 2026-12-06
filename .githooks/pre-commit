@@ -1,0 +1,36 @@
+#!/bin/sh
+# Blocks commits that could contain private financial data.
+# Enable once per clone:  git config core.hooksPath .githooks
+
+fail=0
+files=$(git diff --cached --name-only --diff-filter=ACMR)
+
+for f in $files; do
+  case "$f" in
+    private/*)
+      echo "BLOCKED: $f is in private/ (private financial data)."
+      fail=1
+      continue
+      ;;
+    *.pdf|*.csv|*.xlsx|*.xls|*.ofx|*.qfx)
+      echo "BLOCKED: $f looks like a bank statement or export."
+      fail=1
+      continue
+      ;;
+    *.json)
+      # Spec files are allowed; anything carrying transaction rows is not.
+      if git show ":$f" | grep -qE '"amount_minor"[[:space:]]*:[[:space:]]*-?[0-9]|"fingerprint"[[:space:]]*:[[:space:]]*"[a-f0-9]{64}"|"transactions"[[:space:]]*:[[:space:]]*\[[[:space:]]*\{'; then
+        echo "BLOCKED: $f contains transaction data."
+        fail=1
+      fi
+      ;;
+  esac
+done
+
+if [ "$fail" -ne 0 ]; then
+  echo ""
+  echo "Commit aborted: private financial data must not be committed."
+  echo "Move these files into private/ (git-ignored) and unstage them."
+  exit 1
+fi
+exit 0

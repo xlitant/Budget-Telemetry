@@ -1,0 +1,846 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:banking-import:transaction-export:1.0.0",
+  "title": "Banking import export v1.0.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "taxonomy_version",
+    "mapping_version",
+    "export_id",
+    "base_currency",
+    "export_mode",
+    "period",
+    "accounts",
+    "sources",
+    "transactions",
+    "reconciliation"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "taxonomy_version": {
+      "const": "1.0.0"
+    },
+    "mapping_version": {
+      "type": "string"
+    },
+    "export_id": {
+      "type": "string"
+    },
+    "base_currency": {
+      "const": "CAD"
+    },
+    "export_mode": {
+      "const": "incremental"
+    },
+    "period": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start",
+        "end"
+      ],
+      "properties": {
+        "start": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "end": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        }
+      }
+    },
+    "accounts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "label",
+          "type",
+          "currency"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "credit_card",
+              "chequing",
+              "savings",
+              "cash",
+              "other"
+            ]
+          },
+          "currency": {
+            "const": "CAD"
+          }
+        }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "account_id",
+          "kind",
+          "label",
+          "first_date",
+          "last_date",
+          "coverage_notes"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "account_id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "pasted_text",
+              "pdf",
+              "csv",
+              "xlsx",
+              "image",
+              "other"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "first_date": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_date": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "coverage_notes": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "transactions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "transaction_id",
+          "fingerprint",
+          "occurrence",
+          "account_id",
+          "transaction_date",
+          "date_basis",
+          "posting_date",
+          "raw_description",
+          "merchant",
+          "amount_minor",
+          "currency",
+          "transaction_type",
+          "status",
+          "category_id",
+          "group_id",
+          "expense_type",
+          "classification_confidence",
+          "review_required",
+          "notes",
+          "source_refs",
+          "bank_transaction_id"
+        ],
+        "properties": {
+          "transaction_id": {
+            "type": "string",
+            "pattern": "^txn_[a-f0-9]{64}_[1-9][0-9]*$"
+          },
+          "fingerprint": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "occurrence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "account_id": {
+            "type": "string"
+          },
+          "transaction_date": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "date_basis": {
+            "enum": [
+              "transaction_date",
+              "posting_date_fallback",
+              "statement_date_unspecified"
+            ]
+          },
+          "posting_date": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "raw_description": {
+            "type": "string"
+          },
+          "merchant": {
+            "type": "string"
+          },
+          "amount_minor": {
+            "type": "integer"
+          },
+          "currency": {
+            "const": "CAD"
+          },
+          "transaction_type": {
+            "enum": [
+              "purchase",
+              "refund",
+              "card_payment",
+              "transfer",
+              "income",
+              "investment",
+              "cash_withdrawal",
+              "reward_credit",
+              "other_non_spending",
+              "unknown"
+            ]
+          },
+          "status": {
+            "enum": [
+              "posted",
+              "pending"
+            ]
+          },
+          "category_id": {
+            "enum": [
+              "groceries",
+              "restaurants_takeaway",
+              "cafes_bakeries",
+              "pubs_bars",
+              "alcohol_retail",
+              "clothing_accessories",
+              "household_shopping",
+              "misc_retail_convenience",
+              "public_transport_parking",
+              "vehicle_expenses",
+              "entertainment_hobbies",
+              "lottery_gambling",
+              "entertainment_subscriptions",
+              "software_subscriptions",
+              "healthcare_pharmacy",
+              "fitness_supplements",
+              "rent_housing",
+              "utilities",
+              "phone_internet",
+              "office_postage",
+              "travel_holidays",
+              "personal_insurance",
+              "professional_insurance",
+              "professional_memberships_licensing",
+              "business_software",
+              "other_business",
+              null
+            ]
+          },
+          "group_id": {
+            "enum": [
+              "food_drink",
+              "shopping",
+              "transport",
+              "lifestyle_leisure",
+              "health_wellbeing",
+              "general_living",
+              "business",
+              null
+            ]
+          },
+          "expense_type": {
+            "enum": [
+              "personal",
+              "business",
+              "unknown",
+              "not_applicable"
+            ]
+          },
+          "classification_confidence": {
+            "enum": [
+              "high",
+              "medium",
+              "low",
+              "not_applicable"
+            ]
+          },
+          "review_required": {
+            "type": "boolean"
+          },
+          "notes": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_refs": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "source_id",
+                "row",
+                "page"
+              ],
+              "properties": {
+                "source_id": {
+                  "type": "string"
+                },
+                "row": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "page": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 1
+                }
+              }
+            }
+          },
+          "bank_transaction_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "transaction_type": {
+                  "const": "purchase"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "amount_minor": {
+                  "minimum": 0
+                },
+                "expense_type": {
+                  "enum": [
+                    "personal",
+                    "business",
+                    "unknown"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "transaction_type": {
+                  "const": "refund"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "amount_minor": {
+                  "maximum": 0
+                },
+                "expense_type": {
+                  "enum": [
+                    "personal",
+                    "business",
+                    "unknown"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "transaction_type": {
+                  "enum": [
+                    "card_payment",
+                    "transfer",
+                    "income",
+                    "investment",
+                    "cash_withdrawal",
+                    "reward_credit",
+                    "other_non_spending",
+                    "unknown"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "category_id": {
+                  "const": null
+                },
+                "group_id": {
+                  "const": null
+                },
+                "expense_type": {
+                  "const": "not_applicable"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "category_id": {
+                  "const": null
+                },
+                "transaction_type": {
+                  "enum": [
+                    "purchase",
+                    "refund"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "group_id": {
+                  "const": null
+                },
+                "review_required": {
+                  "const": true
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "transaction_type": {
+                  "const": "unknown"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "review_required": {
+                  "const": true
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "category_id": {
+                  "enum": [
+                    "groceries",
+                    "restaurants_takeaway",
+                    "cafes_bakeries",
+                    "pubs_bars",
+                    "alcohol_retail"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "group_id": {
+                  "const": "food_drink"
+                },
+                "expense_type": {
+                  "const": "personal"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "category_id": {
+                  "enum": [
+                    "clothing_accessories",
+                    "household_shopping",
+                    "misc_retail_convenience"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "group_id": {
+                  "const": "shopping"
+                },
+                "expense_type": {
+                  "const": "personal"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "category_id": {
+                  "enum": [
+                    "public_transport_parking",
+                    "vehicle_expenses"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "group_id": {
+                  "const": "transport"
+                },
+                "expense_type": {
+                  "const": "personal"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "category_id": {
+                  "enum": [
+                    "entertainment_hobbies",
+                    "lottery_gambling",
+                    "entertainment_subscriptions",
+                    "software_subscriptions"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "group_id": {
+                  "const": "lifestyle_leisure"
+                },
+                "expense_type": {
+                  "const": "personal"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "category_id": {
+                  "enum": [
+                    "healthcare_pharmacy",
+                    "fitness_supplements"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "group_id": {
+                  "const": "health_wellbeing"
+                },
+                "expense_type": {
+                  "const": "personal"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "category_id": {
+                  "enum": [
+                    "rent_housing",
+                    "utilities",
+                    "phone_internet",
+                    "office_postage",
+                    "travel_holidays",
+                    "personal_insurance"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "group_id": {
+                  "const": "general_living"
+                },
+                "expense_type": {
+                  "const": "personal"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "category_id": {
+                  "enum": [
+                    "professional_insurance",
+                    "professional_memberships_licensing",
+                    "business_software",
+                    "other_business"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "group_id": {
+                  "const": "business"
+                },
+                "expense_type": {
+                  "const": "business"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "reconciliation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "overall",
+        "by_month",
+        "by_source",
+        "duplicate_rows_omitted",
+        "coverage_notes"
+      ],
+      "properties": {
+        "overall": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "row_count",
+            "posted_purchase_minor",
+            "posted_refund_minor",
+            "posted_personal_minor",
+            "posted_business_minor",
+            "posted_unallocated_minor",
+            "posted_net_expense_minor",
+            "pending_net_expense_minor",
+            "non_spending_net_minor",
+            "review_count",
+            "reconciliation_difference_minor"
+          ],
+          "properties": {
+            "row_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "posted_purchase_minor": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "posted_refund_minor": {
+              "type": "integer"
+            },
+            "posted_personal_minor": {
+              "type": "integer"
+            },
+            "posted_business_minor": {
+              "type": "integer"
+            },
+            "posted_unallocated_minor": {
+              "type": "integer"
+            },
+            "posted_net_expense_minor": {
+              "type": "integer"
+            },
+            "pending_net_expense_minor": {
+              "type": "integer"
+            },
+            "non_spending_net_minor": {
+              "type": "integer"
+            },
+            "review_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "reconciliation_difference_minor": {
+              "type": "integer"
+            }
+          }
+        },
+        "by_month": {
+          "type": "object",
+          "patternProperties": {
+            "^\\d{4}-\\d{2}$": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "row_count",
+                "posted_purchase_minor",
+                "posted_refund_minor",
+                "posted_personal_minor",
+                "posted_business_minor",
+                "posted_unallocated_minor",
+                "posted_net_expense_minor",
+                "pending_net_expense_minor",
+                "non_spending_net_minor",
+                "review_count",
+                "reconciliation_difference_minor"
+              ],
+              "properties": {
+                "row_count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "posted_purchase_minor": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "posted_refund_minor": {
+                  "type": "integer"
+                },
+                "posted_personal_minor": {
+                  "type": "integer"
+                },
+                "posted_business_minor": {
+                  "type": "integer"
+                },
+                "posted_unallocated_minor": {
+                  "type": "integer"
+                },
+                "posted_net_expense_minor": {
+                  "type": "integer"
+                },
+                "pending_net_expense_minor": {
+                  "type": "integer"
+                },
+                "non_spending_net_minor": {
+                  "type": "integer"
+                },
+                "review_count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "reconciliation_difference_minor": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "by_source": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "row_count",
+              "posted_purchase_minor",
+              "posted_refund_minor",
+              "posted_personal_minor",
+              "posted_business_minor",
+              "posted_unallocated_minor",
+              "posted_net_expense_minor",
+              "pending_net_expense_minor",
+              "non_spending_net_minor",
+              "review_count",
+              "reconciliation_difference_minor"
+            ],
+            "properties": {
+              "row_count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "posted_purchase_minor": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "posted_refund_minor": {
+                "type": "integer"
+              },
+              "posted_personal_minor": {
+                "type": "integer"
+              },
+              "posted_business_minor": {
+                "type": "integer"
+              },
+              "posted_unallocated_minor": {
+                "type": "integer"
+              },
+              "posted_net_expense_minor": {
+                "type": "integer"
+              },
+              "pending_net_expense_minor": {
+                "type": "integer"
+              },
+              "non_spending_net_minor": {
+                "type": "integer"
+              },
+              "review_count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "reconciliation_difference_minor": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "duplicate_rows_omitted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "coverage_notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,184 @@
+{
+  "taxonomy_version": "1.0.0",
+  "groups": [
+    {
+      "id": "food_drink",
+      "label": "Food & drink",
+      "expense_type": "personal",
+      "categories": [
+        {
+          "id": "groceries",
+          "label": "Groceries & supermarkets",
+          "description": "Grocery stores and supermarket purchases"
+        },
+        {
+          "id": "restaurants_takeaway",
+          "label": "Restaurants & takeaway",
+          "description": "Meal-focused restaurants, food halls, fast food and takeaway"
+        },
+        {
+          "id": "cafes_bakeries",
+          "label": "Cafés & bakeries",
+          "description": "Coffee, tea, bakery and dessert establishments"
+        },
+        {
+          "id": "pubs_bars",
+          "label": "Pubs & bars",
+          "description": "Full bill at pubs, bars, brewpubs and sports bars, including food and tips"
+        },
+        {
+          "id": "alcohol_retail",
+          "label": "Alcohol (LCBO)",
+          "description": "Off-premises alcohol retail"
+        }
+      ]
+    },
+    {
+      "id": "shopping",
+      "label": "Shopping",
+      "expense_type": "personal",
+      "categories": [
+        {
+          "id": "clothing_accessories",
+          "label": "Clothing & accessories",
+          "description": "Clothing, footwear, bags and fashion accessories"
+        },
+        {
+          "id": "household_shopping",
+          "label": "Household shopping",
+          "description": "Home goods, hardware and household supplies"
+        },
+        {
+          "id": "misc_retail_convenience",
+          "label": "Miscellaneous retail & convenience",
+          "description": "Convenience stores, airport sundry shops, newsstands and variety shops"
+        }
+      ]
+    },
+    {
+      "id": "transport",
+      "label": "Transport",
+      "expense_type": "personal",
+      "categories": [
+        {
+          "id": "public_transport_parking",
+          "label": "Public transport & parking",
+          "description": "Transit fares, PRESTO, parking, personal taxis and rideshare"
+        },
+        {
+          "id": "vehicle_expenses",
+          "label": "Vehicle expenses",
+          "description": "Fuel, repairs, maintenance, vehicle insurance and registration"
+        }
+      ]
+    },
+    {
+      "id": "lifestyle_leisure",
+      "label": "Lifestyle & leisure",
+      "expense_type": "personal",
+      "categories": [
+        {
+          "id": "entertainment_hobbies",
+          "label": "Entertainment & hobbies",
+          "description": "Cinema, museums, activities, games, music purchases and hobbies"
+        },
+        {
+          "id": "lottery_gambling",
+          "label": "Lottery & gambling",
+          "description": "Lottery and gambling purchases"
+        },
+        {
+          "id": "entertainment_subscriptions",
+          "label": "Entertainment subscriptions",
+          "description": "Recurring music and video streaming"
+        },
+        {
+          "id": "software_subscriptions",
+          "label": "Software subscriptions",
+          "description": "Personal software and AI subscriptions"
+        }
+      ]
+    },
+    {
+      "id": "health_wellbeing",
+      "label": "Health & wellbeing",
+      "expense_type": "personal",
+      "categories": [
+        {
+          "id": "healthcare_pharmacy",
+          "label": "Healthcare & pharmacy",
+          "description": "Medical, dental and pharmacy purchases"
+        },
+        {
+          "id": "fitness_supplements",
+          "label": "Fitness & supplements",
+          "description": "Gym, sports participation, fitness equipment and supplements"
+        }
+      ]
+    },
+    {
+      "id": "general_living",
+      "label": "General living expenses",
+      "expense_type": "personal",
+      "categories": [
+        {
+          "id": "rent_housing",
+          "label": "Rent & housing",
+          "description": "Rent and identified housing costs; flag mortgage principal"
+        },
+        {
+          "id": "utilities",
+          "label": "Utilities",
+          "description": "Electricity, heating, water and related utilities"
+        },
+        {
+          "id": "phone_internet",
+          "label": "Phone & internet",
+          "description": "Mobile, internet and international calling"
+        },
+        {
+          "id": "office_postage",
+          "label": "Office & postage",
+          "description": "Personal stationery, printing, shipping and postage"
+        },
+        {
+          "id": "travel_holidays",
+          "label": "Travel & holidays",
+          "description": "Flights, accommodation and holiday bookings, not airport retail by location alone"
+        },
+        {
+          "id": "personal_insurance",
+          "label": "Personal insurance",
+          "description": "Personal insurance excluding vehicle and business insurance"
+        }
+      ]
+    },
+    {
+      "id": "business",
+      "label": "Business expenses",
+      "expense_type": "business",
+      "categories": [
+        {
+          "id": "professional_insurance",
+          "label": "Professional insurance",
+          "description": "Professional liability and business insurance"
+        },
+        {
+          "id": "professional_memberships_licensing",
+          "label": "Professional memberships & licensing",
+          "description": "Professional engineering dues and licensing"
+        },
+        {
+          "id": "business_software",
+          "label": "Business software",
+          "description": "Software explicitly identified as business-related"
+        },
+        {
+          "id": "other_business",
+          "label": "Other business expenses",
+          "description": "Other explicitly identified business purchases"
+        }
+      ]
+    }
+  ]
+}

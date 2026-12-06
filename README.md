@@ -7,8 +7,12 @@ files anywhere static and install to your Android home screen.
 
 | File | Purpose |
 |---|---|
-| `app.jsx` | **All the app code.** Babel transpiles it in the browser at load time |
-| `index.html` | Thin shell: loads React, d3 and Babel (pinned versions) from CDN, then `app.jsx` |
+| `app.jsx` | **All the app UI.** Babel transpiles it in the browser at load time |
+| `ledger.js` | Spending-ledger logic: import validation, fingerprints, de-duplication, totals (plain JS) |
+| `index.html` | Thin shell: loads React, d3 and Babel (pinned versions) from CDN, then `ledger.js` and `app.jsx` |
+| `import-spec/` | The import contract, JSON schema, category list and reference validator (no data) |
+| `tests/` | Ledger tests (`node tests/run-tests.mjs`, or open `tests/ledger-tests.html` via a local server) |
+| `.githooks/pre-commit` | Blocks commits containing financial data |
 | `manifest.json` | Makes it installable — name, icons, standalone display |
 | `sw.js` | Service worker; caches everything so it works offline |
 | `icon-192.png`, `icon-512.png`, `icon-512-maskable.png` | Home screen icons |
@@ -35,9 +39,36 @@ HTTPS is required for service workers, which both of the above provide automatic
 
 After the first load it works offline, including on airplane mode.
 
+## Spending imports
+
+Spending is a record built from monthly JSON exports, not typed in by hand:
+
+1. Give your statements to the LLM import chat set up with the files in `import-spec/`.
+2. Download the `.json` export it produces.
+3. **Spending → Import JSON.** The file is validated against `import-spec/transaction_schema.json`.
+   Every transaction ID is recomputed, and the reconciliation totals must match to the cent.
+   You then get a preview, and nothing is saved until you confirm.
+   Re-importing a file adds nothing; pending charges that later post are linked to the existing row, not duplicated.
+   Categories you've corrected by hand are never overwritten by a later import.
+
+The tab shows monthly trends by group, a per-category breakdown with month-over-month changes,
+a month-vs-month comparison, category sparklines, top merchants, a review bucket, and plan-vs-actual
+against your Budget categories (mapping editable on the Spending tab).
+
+## Keeping financial data out of git
+
+**Statements, exports, the test fixture and backups must never be committed.**
+
+- Put them in `private/`. That folder is git-ignored, as are `*export*.json`, `*backup*.json`, `*.pdf`, `*.csv` and similar files.
+- The pre-commit hook in `.githooks/` refuses any staged file that contains transaction data.
+  Enable it once per clone: `git config core.hooksPath .githooks`.
+- Ledger tests read the real fixture from `private/example_export.json` and `private/expected_results.json` at run time.
+  The test files themselves contain no data.
+- The service worker never caches anything under `private/` or `tests/`.
+
 ## Your data
 
-Everything (salary, category adjustments, expenses, holdings, goals) is saved
+Everything (salary, category adjustments, imported spending, holdings, goals) is saved
 automatically via `localStorage` under the key `budget-telemetry:v2`, on-device
 only. Nothing is transmitted anywhere. Data from older versions (`holdings:v1`) is
 migrated automatically on first load and the old entry is left untouched.
