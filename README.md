@@ -7,18 +7,18 @@ files anywhere static and install to your Android home screen.
 
 | File | Purpose |
 |---|---|
-| `index.html` | The whole app (React + d3 from CDN, Babel transpiles in-browser) |
+| `app.jsx` | **All the app code.** Babel transpiles it in the browser at load time |
+| `index.html` | Thin shell: loads React, d3 and Babel (pinned versions) from CDN, then `app.jsx` |
 | `manifest.json` | Makes it installable — name, icons, standalone display |
 | `sw.js` | Service worker; caches everything so it works offline |
 | `icon-192.png`, `icon-512.png`, `icon-512-maskable.png` | Home screen icons |
-| `app.jsx` | The unminified source, for reference/editing only — not loaded at runtime |
 
 ## Deploy (GitHub Pages — free, ~5 min)
 
 1. Create a new GitHub repo (private is fine — Pages still works on free accounts
    for public repos; use public if Pages is unavailable on yours).
-2. Upload `index.html`, `manifest.json`, `sw.js`, and the three `icon-*.png` files
-   to the repo root.
+2. Upload `index.html`, `app.jsx`, `manifest.json`, `sw.js`, and the three `icon-*.png`
+   files to the repo root.
 3. Repo **Settings → Pages → Source: Deploy from a branch → `main` / `(root)` → Save**.
 4. Wait ~1 minute. Your URL will be `https://<username>.github.io/<repo>/`.
 
@@ -37,20 +37,33 @@ After the first load it works offline, including on airplane mode.
 
 ## Your data
 
-Saved via `localStorage` under the key `holdings:v1`, on-device only. Nothing is
-transmitted anywhere. Note that clearing Chrome's site data will erase it, so if
-the numbers matter, keep a copy of the figures somewhere else too.
+Everything (salary, category adjustments, expenses, holdings, goals) is saved
+automatically via `localStorage` under the key `budget-telemetry:v2`, on-device
+only. Nothing is transmitted anywhere. Data from older versions (`holdings:v1`) is
+migrated automatically on first load and the old entry is left untouched.
+
+Clearing Chrome's site data will erase it, so use **Holdings → ↓ EXP → Full backup
+(JSON)** now and then, and **↑ IMP** to restore.
 
 ## Editing later
 
-Edit `index.html` directly — the app source is inline near the bottom, inside the
-`<script type="text/babel">` block. After any change, **bump the `CACHE` version
-string in `sw.js`** (e.g. `v1` → `v2`), or phones will keep serving the old cached
-copy.
+Edit `app.jsx`. Updates reach phones automatically: the service worker fetches app
+files network-first, so the next load while online gets the new code (offline it
+falls back to the cached copy). Only bump `CACHE` in `sw.js` if you change the CDN
+URLs in `index.html`.
+
+To test locally, serve the folder over HTTP (opening `index.html` as a file won't
+load `app.jsx`):
+
+```
+python -m http.server 8000
+```
+
+then open http://localhost:8000.
 
 ## Notes
 
 - Babel transpiles JSX at load time, which adds roughly a second to the first paint.
   Acceptable for personal use; precompiling would remove it if it ever bothers you.
-- The three CDN scripts are cached by the service worker on first run, so the app
+- The CDN scripts are pinned to exact versions and cached by the service worker on first run, so the app
   isn't dependent on them being reachable afterwards.

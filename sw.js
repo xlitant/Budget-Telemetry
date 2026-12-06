@@ -1,30 +1,35 @@
-// Bump this version string whenever you edit index.html so phones pick up the change.
-const CACHE = "budget-telemetry-v12";
+// App files (index.html, app.jsx, manifest, icons) are fetched network-first, so
+// edits show up on the next load whenever the phone is online — no version bump
+// needed. CDN libraries are pinned to exact versions, so they're served cache-first.
+// Only change CACHE if you need to force-clear everything (e.g. after changing CDN URLs).
+const CACHE = "budget-telemetry-v13";
 
-const ASSETS = [
+const APP_ASSETS = [
   "./",
   "./index.html",
+  "./app.jsx",
   "./manifest.json",
   "./icon-192.png",
   "./icon-512.png",
-  "https://unpkg.com/react@18/umd/react.production.min.js",
-  "https://unpkg.com/react-dom@18/umd/react-dom.production.min.js",
-  "https://unpkg.com/d3@7/dist/d3.min.js",
-  "https://unpkg.com/@babel/standalone/babel.min.js",
 ];
 
-// Cache everything on install so the app works fully offline afterwards.
+const CDN_ASSETS = [
+  "https://unpkg.com/react@18.3.1/umd/react.production.min.js",
+  "https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js",
+  "https://unpkg.com/d3@7.9.0/dist/d3.min.js",
+  "https://unpkg.com/@babel/standalone@7.24.7/babel.min.js",
+];
+
 self.addEventListener("install", (e) => {
   e.waitUntil(
     caches.open(CACHE).then((c) =>
       // Individual failures shouldn't abort the whole install.
-      Promise.allSettled(ASSETS.map((url) => c.add(url)))
+      Promise.allSettled([...APP_ASSETS, ...CDN_ASSETS].map((url) => c.add(url)))
     )
   );
   self.skipWaiting();
 });
 
-// Clear out old versions when the cache name changes.
 self.addEventListener("activate", (e) => {
   e.waitUntil(
     caches.keys().then((keys) =>
@@ -34,21 +39,30 @@ self.addEventListener("activate", (e) => {
   self.clients.claim();
 });
 
-// Cache-first, falling back to network, then refreshing the cache in the background.
+function putInCache(request, res) {
+  if (res && (res.status === 200 || res.type === "opaque")) {
+    const copy = res.clone();
+    caches.open(CACHE).then((c) => c.put(request, copy));
+  }
+  return res;
+}
+
 self.addEventListener("fetch", (e) => {
   if (e.request.method !== "GET") return;
-  e.respondWith(
-    caches.match(e.request).then((hit) => {
-      const fetched = fetch(e.request)
-        .then((res) => {
-          if (res && res.status === 200) {
-            const copy = res.clone();
-            caches.open(CACHE).then((c) => c.put(e.request, copy));
-          }
-          return res;
-        })
-        .catch(() => hit);
-      return hit || fetched;
-    })
-  );
+  const url = new URL(e.request.url);
+  const sameOrigin = url.origin === self.location.origin;
+
+  if (sameOrigin) {
+    // Network-first: fresh code when online, cached copy when offline.
+    e.respondWith(
+      fetch(e.request)
+        .then((res) => putInCache(e.request, res))
+        .catch(() => caches.match(e.request).then((hit) => hit || caches.match("./index.html")))
+    );
+  } else {
+    // Cache-first for pinned, immutable CDN files and fonts.
+    e.respondWith(
+      caches.match(e.request).then((hit) => hit || fetch(e.request).then((res) => putInCache(e.request, res)))
+    );
+  }
 });
